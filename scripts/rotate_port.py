@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from sui_api import SuiApi, SuiError  # noqa: E402
-from ssh_run import get_client, load_env, run  # noqa: E402
+from ssh_run import fill_from_install_result, get_client, load_env, run  # noqa: E402
 
 # 节点别名 → (配置键, 传输层, 入站 type)
 NODE_MAP = {
@@ -82,35 +82,91 @@ def pick_port(api, proto: str, cfg: dict) -> int:
     raise SuiError("候选端口池全部被占用或已失效，请用 --port 手动指定")
 
 
-def apply_firewall(cli, port: int, proto: str, dry_run: bool) -> None:
+def firewall_protos(ib_type: str, proto: str) -> list[str]:
+    """Shadowsocks 默认带 UDP relay，需要同时处理 tcp 与 udp。"""
+    if ib_type == "shadowsocks":
+        return ["tcp", "udp"]
+    return [proto]
+
+
+def hy2_nat_commands(old_port: int, new_port: int, hop_range: str) -> tuple[str, str, str]:
+    """生成更新 Hysteria2 端口跳跃 *nat PREROUTING 规则的命令三元组。"""
+    del_cmd = (
+        f"iptables -t nat -D PREROUTING -p udp -m udp --dport {hop_range} "
+        f"-j REDIRECT --to-ports {old_port}"
+    )
+    check_cmd = (
+        f"iptables -t nat -C PREROUTING -p udp -m udp --dport {hop_range} "
+        f"-j REDIRECT --to-ports {new_port}"
+    )
+    add_cmd = (
+        f"iptables -t nat -A PREROUTING -p udp -m udp --dport {hop_range} "
+        f"-j REDIRECT --to-ports {new_port}"
+    )
+    return del_cmd, check_cmd, add_cmd
+
+
+def update_tag_port(tag: str, old_port: int, new_port: int) -> str:
+    """将 tag 里的旧端口号替换为新端口号（优先替换末尾 -<port>）。"""
+    suffix = f"-{old_port}"
+    if tag.endswith(suffix):
+        return tag[:-len(suffix)] + f"-{new_port}"
+    return tag.replace(str(old_port), str(new_port))
+
+
+def apply_firewall(cli, port: int, protos: list[str], dry_run: bool) -> None:
     if dry_run:
-        print("  [dry-run] 将放行 %s/%d" % (proto, port))
+        for proto in protos:
+            print("  [dry-run] 将放行 %s/%d" % (proto, port))
         return
-    check = 'iptables -C INPUT -p %s --dport %d -j ACCEPT' % (proto, port)
-    rc, _, _ = run(cli, check, timeout=20)
-    if rc == 0:
-        print("  iptables: %s/%d 已存在" % (proto, port))
-    else:
-        run(cli, 'iptables -I INPUT 1 -p %s --dport %d -j ACCEPT' % (proto, port), timeout=20)
-        print("  iptables: 已放行 %s/%d" % (proto, port))
+    for proto in protos:
+        check = 'iptables -C INPUT -p %s --dport %d -j ACCEPT' % (proto, port)
+        rc, _, _ = run(cli, check, timeout=20)
+        if rc == 0:
+            print("  iptables: %s/%d 已存在" % (proto, port))
+        else:
+            run(cli, 'iptables -I INPUT 1 -p %s --dport %d -j ACCEPT' % (proto, port), timeout=20)
+            print("  iptables: 已放行 %s/%d" % (proto, port))
     run(cli, "iptables-save > /etc/iptables/rules.v4", timeout=20)
     print("  iptables: 规则已持久化")
 
 
-def drop_firewall(cli, port: int, proto: str) -> None:
-    """删掉旧端口的放行规则。可能有重复添加的多条，循环删干净。"""
-    removed = 0
-    for _ in range(10):
-        rc, _, _ = run(cli, 'iptables -D INPUT -p %s --dport %d -j ACCEPT' % (proto, port),
-                       timeout=20)
+def apply_hy2_nat(cli, old_port: int, new_port: int, hop_range: str, dry_run: bool) -> None:
+    if not hop_range:
+        return
+    if dry_run:
+        print("  [dry-run] 将更新 Hy2 端口跳跃 NAT: %s/udp -> %d" % (hop_range, new_port))
+        return
+    del_cmd, check_cmd, add_cmd = hy2_nat_commands(old_port, new_port, hop_range)
+    for _ in range(5):
+        rc, _, _ = run(cli, del_cmd, timeout=20)
         if rc != 0:
             break
-        removed += 1
-    if removed:
+    rc, _, _ = run(cli, check_cmd, timeout=20)
+    if rc != 0:
+        run(cli, add_cmd, timeout=20)
+    run(cli, "iptables-save > /etc/iptables/rules.v4", timeout=20)
+    print("  iptables: 已更新 Hy2 端口跳跃 NAT (%s/udp -> %d)" % (hop_range, new_port))
+
+
+def drop_firewall(cli, port: int, protos: list[str]) -> None:
+    """删掉旧端口的放行规则。可能有重复添加的多条，循环删干净。"""
+    total_removed = 0
+    for proto in protos:
+        removed = 0
+        for _ in range(10):
+            rc, _, _ = run(cli, 'iptables -D INPUT -p %s --dport %d -j ACCEPT' % (proto, port),
+                           timeout=20)
+            if rc != 0:
+                break
+            removed += 1
+        if removed:
+            print("  iptables: 已删除旧端口 %s/%d 的 %d 条规则" % (proto, port, removed))
+            total_removed += removed
+        else:
+            print("  iptables: 旧端口 %s/%d 无规则可删" % (proto, port))
+    if total_removed:
         run(cli, "iptables-save > /etc/iptables/rules.v4", timeout=20)
-        print("  iptables: 已删除旧端口 %s/%d 的 %d 条规则" % (proto, port, removed))
-    else:
-        print("  iptables: 旧端口 %s/%d 无规则可删" % (proto, port))
 
 
 def verify_from_outside(host: str, port: int, proto: str, timeout: float = 8.0):
@@ -137,6 +193,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="只打印，不改动")
     ap.add_argument("--cleanup-old", action="store_true",
                     help="换完后删掉旧端口的 iptables 规则（默认保留，方便回退）")
+    ap.add_argument("--env", help="指定配置文件路径，替代默认 deploy.env")
     args = ap.parse_args()
 
     if args.list:
@@ -153,42 +210,48 @@ def main() -> int:
         ap.error("--node 只能是 %s" % " / ".join(sorted(set(NODE_MAP))))
 
     cfg_key, proto, ib_type = NODE_MAP[key]
-    cfg = load_env()
-    api = SuiApi.from_env(cfg)
-    api.login()
-
-    # 找到目标入站。必须按 id 单条查：全量列表会裁掉 out_json（见 pitfalls §3.10）
-    target = None
-    for summary in api.inbounds():
-        if summary["type"] != ib_type:
-            continue
-        target = api.inbounds(summary["id"])[0]
-        break
-    if target is None:
-        sys.stderr.write("找不到类型为 %s 的入站（该节点可能没部署）\n" % ib_type)
-        return 1
-
-    old = int(target["listen_port"])
-    new = args.port or pick_port(api, proto, cfg)
-    if new == old:
-        sys.stderr.write("新端口与当前端口相同（%d），请换一个\n" % new)
-        return 1
-
-    print("节点 %s: %d -> %d (%s)" % (target["tag"], old, new, proto))
-
-    if not args.dry_run:
-        target["listen_port"] = new
-        target["tag"] = target["tag"].replace(str(old), str(new))
-        target["addrs"] = [{"server": cfg["DOMAIN"], "server_port": new, "remark": ""}]
-        if isinstance(target.get("out_json"), dict):
-            target["out_json"]["server_port"] = new
-            target["out_json"]["tag"] = target["tag"]
-        api.save_inbound(target)
-        print("  面板: 入站已更新")
+    protos = firewall_protos(ib_type, proto)
+    cfg = load_env(args.env)
 
     cli = get_client(cfg)
     try:
-        apply_firewall(cli, new, proto, args.dry_run)
+        fill_from_install_result(cli, cfg)
+        api = SuiApi.from_env(cfg)
+        api.login(cfg=cfg)
+
+        # 找到目标入站。必须按 id 单条查：全量列表会裁掉 out_json（见 pitfalls §3.10）
+        target = None
+        for summary in api.inbounds():
+            if summary["type"] != ib_type:
+                continue
+            target = api.inbounds(summary["id"])[0]
+            break
+        if target is None:
+            sys.stderr.write("找不到类型为 %s 的入站（该节点可能没部署）\n" % ib_type)
+            return 1
+
+        old = int(target["listen_port"])
+        new = args.port or pick_port(api, proto, cfg)
+        if new == old:
+            sys.stderr.write("新端口与当前端口相同（%d），请换一个\n" % new)
+            return 1
+
+        print("节点 %s: %d -> %d (%s)" % (target["tag"], old, new, "+".join(protos)))
+
+        if not args.dry_run:
+            target["listen_port"] = new
+            target["tag"] = update_tag_port(target["tag"], old, new)
+            target["addrs"] = [{"server": cfg["DOMAIN"], "server_port": new, "remark": ""}]
+            if isinstance(target.get("out_json"), dict):
+                target["out_json"]["server_port"] = new
+                target["out_json"]["tag"] = target["tag"]
+            api.save_inbound(target)
+            print("  面板: 入站已更新")
+
+        apply_firewall(cli, new, protos, args.dry_run)
+        if ib_type == "hysteria2":
+            hop_range = (cfg.get("HY2_HOP_RANGE") or "").strip()
+            apply_hy2_nat(cli, old, new, hop_range, args.dry_run)
 
         if not args.dry_run:
             import time
@@ -211,7 +274,7 @@ def main() -> int:
                 print("  外部: UDP 端口无法从本机验证，需真实客户端拨号")
 
             if args.cleanup_old:
-                drop_firewall(cli, old, proto)
+                drop_firewall(cli, old, protos)
     finally:
         cli.close()
 
@@ -226,7 +289,8 @@ def main() -> int:
     print("     DEAD_PORTS=%s" % ",".join(str(p) for p in sorted(dead_ports(cfg) | {old})))
     if not args.cleanup_old:
         print("  4. 旧端口的 iptables 规则还在（方便回退）。稳定后可删，或换端口时加 --cleanup-old：")
-        print("     iptables -D INPUT -p %s --dport %d -j ACCEPT" % (proto, old))
+        for p in protos:
+            print("     iptables -D INPUT -p %s --dport %d -j ACCEPT" % (p, old))
     return 0
 
 

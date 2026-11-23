@@ -103,10 +103,13 @@ UDP 限速通常按**单端口**做，TUIC 就是这么死的。所以默认把
 ## 特性
 
 - **非交互安装**：不走官方交互式 install.sh，直接下 release + 改 DB，每步可回读校验
-- **幂等部署**：重复执行不会重复创建对象，也不会让凭据"漂移"
+- **多机环境隔离**：所有运维脚本支持 `--env envs/<name>.env`（或 `SUI_ENV`），可同时管理多台 VPS
+- **SQLite JSONB 自愈**：自动安装 `sui-fix-inbounds.sh` + systemd `ExecStartPre`，修复 Debian 13 (SQLite ≥3.45) 面板编辑用户后重启炸核的问题（`references/pitfalls.md` §2.10）
+- **幂等部署**：重复执行不会重复创建对象，增量添加协议时自动合并客户端凭据
 - **三格式订阅**：通用 base64 / Clash YAML / sing-box JSON，一条身份出全部节点
+- **脱敏交付报告**：`render_report.py --redact` 可生成隐藏密码、路径与凭据的 `.redacted` 副本，附带 Clash 全局端口跳跃覆写脚本
 - **三层验证**：服务端状态 → 外部可达 → 真实客户端拨号，明确标注每层能证明什么
-- **离线测试**：45 个单元测试，覆盖密钥格式、端口规划、配置解析、API 参数构造，
+- **离线测试**：单元测试覆盖密钥格式、端口规划、配置解析、API 参数、脱敏与端口轮换，
   并校验文档与代码一致（章节引用不悬空、兼容性表与 `CLIENT_SUPPORT` 逐格相等）
 - **可配节点集**：`TUIC_PORT` / `SS_PORT` 留空就不部署，防火墙规则同步跟着走
 - **实战坑位**：`references/pitfalls.md` 记录了 50+ 个实际踩过的问题与根因，顶部是
@@ -127,6 +130,8 @@ python scripts/deploy_nodes.py
 python scripts/ssh_run.py -f scripts/verify_nodes.sh
 python scripts/check_ports.py          # 从本机确认端口可达
 python scripts/render_report.py -o .
+# 多机维护时可通过 --env 指定配置文件（如 envs/us.env），--redact 输出脱敏报告
+python scripts/render_report.py --env envs/us.env --redact -o .
 ```
 
 依赖：Python 3.8+、`paramiko`、`openssl`。
@@ -141,12 +146,12 @@ python scripts/render_report.py -o .
 │   ├── ssh_run.py                    # 通用 SSH 执行器
 │   ├── sui_api.py                    # 面板 API 客户端
 │   ├── setup_base.sh                 # 系统基线 + iptables + BBR
-│   ├── install_sui.sh                # 安装 + ACME 证书
+│   ├── install_sui.sh                # 安装 + ACME 证书 + DB 备份与 JSONB 自愈钩子
 │   ├── deploy_nodes.py               # 创建入站 + 订阅用户
-│   ├── rotate_port.py                # 一键换端口
-│   ├── verify_nodes.sh               # 端到端验证（17 项，含端口跳跃）
+│   ├── rotate_port.py                # 一键换端口（含 Hy2 NAT 与 SS UDP 同步）
+│   ├── verify_nodes.sh               # 端到端验证（15+ 项，含端口跳跃）
 │   ├── bench_nodes.py                # 本机拨测：延迟 + 100MB 持续吞吐
-│   └── render_report.py              # 交付文档生成
+│   └── render_report.py              # 交付文档生成（支持 --redact 脱敏）
 ├── references/
 │   ├── pitfalls.md                   # 踩坑记录（每次部署都该看）
 │   ├── sui-api.md                    # 面板 API 参考

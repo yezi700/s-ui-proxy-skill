@@ -178,6 +178,8 @@ def collect(cfg: dict) -> dict:
         "sub_url": sub_base,
         "sub_clash": sub_base + "?format=clash",
         "sub_json": sub_base + "?format=json",
+        "ssh_port": str(cfg.get("SSH_PORT") or "22"),
+        "acme_port": str(cfg.get("ACME_PORT") or "80"),
         "inbounds": [],
         "hop_range": (cfg.get("HY2_HOP_RANGE") or "").strip(),
         "links": [],
@@ -190,24 +192,30 @@ def collect(cfg: dict) -> dict:
     live = {ib.get("tag"): ib for ib in (api.singbox_config().get("inbounds") or [])}
     for ib in api.inbounds():
         tag = ib.get("tag")
+        typ = ib.get("type")
+        transport = "TCP+UDP" if typ == "shadowsocks" else proto_transport(typ)
         data["inbounds"].append({
             "tag": tag,
-            "type": ib.get("type"),
-            "label": proto_label(ib.get("type")),
-            "transport": proto_transport(ib.get("type")),
+            "type": typ,
+            "label": proto_label(typ),
+            "transport": transport,
             "port": ib.get("listen_port"),
             "tls_id": ib.get("tls_id"),
             "users": len((live.get(tag) or {}).get("users") or []),
-            "desc": proto_desc(ib.get("type")),
+            "desc": proto_desc(typ),
         })
 
-    # 订阅链接（实测拉一次）
+    # 订阅链接（实测拉一次，绕过本机系统代理）
     try:
         import ssl
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        with urllib.request.urlopen(sub_base, timeout=20, context=ctx) as r:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        with opener.open(sub_base, timeout=20) as r:
             raw = r.read().decode()
         try:
             data["links"] = [ln for ln in base64.b64decode(raw).decode().splitlines() if ln.strip()]
@@ -249,6 +257,39 @@ def link_params(uri: str) -> dict:
     }
 
 
+def _mask_url_secret_path(url: str) -> str:
+    """将面板/订阅 URL 中的第一段随机路径替换为 <REDACTED>。"""
+    if not url:
+        return url
+    import re
+    return re.sub(r"^(https?://[^/]+/)([^/?#]+)(.*)$", r"\1<REDACTED>\3", url)
+
+
+def _mask_link_secret(uri: str) -> str:
+    """将分享链接中的 userinfo 凭据与敏感查询参数替换为 <REDACTED>。"""
+    if not uri:
+        return uri
+    import re
+    masked = re.sub(r"^([a-zA-Z0-9+.-]+://)([^/@]+)@", r"\1<REDACTED>@", uri)
+    masked = re.sub(r"([?&](?:password|obfs-password|pbk|sid)=)([^&#]+)", r"\1<REDACTED>", masked)
+    return masked
+
+
+def redact_data(d: dict) -> dict:
+    """返回脱敏副本，隐藏面板密码、随机路径与节点分享链接凭据。"""
+    import copy
+    out = copy.deepcopy(d)
+    out["redacted"] = True
+    if out.get("panel_pass"):
+        out["panel_pass"] = "<REDACTED>"
+    for k in ("panel_url", "sub_url", "sub_clash", "sub_json"):
+        if out.get(k):
+            out[k] = _mask_url_secret_path(out[k])
+    if out.get("links"):
+        out["links"] = [_mask_link_secret(ln) for ln in out["links"]]
+    return out
+
+
 # ---------------------------------------------------------------- Markdown
 
 def render_md(d: dict) -> str:
@@ -265,7 +306,10 @@ def render_md(d: dict) -> str:
     A("# %s 代理节点部署信息" % d["domain"])
     A("")
     A("> 由 `render_report.py` 自动生成，数据来自面板 API 与订阅端点实测回读。")
-    A("> ⚠️ 含明文凭据，勿外传、勿提交公开仓库。")
+    if d.get("redacted"):
+        A("> ℹ️ 已脱敏版本：面板密码、随机路径与节点凭据已替换为 `<REDACTED>`。")
+    else:
+        A("> ⚠️ 含明文凭据，勿外传、勿提交公开仓库。")
     A("")
     A(S("面板"))
     A("")
@@ -311,6 +355,9 @@ def render_md(d: dict) -> str:
         A("")
 
     if d.get("hop_range") and any(ib["type"] == "hysteria2" for ib in d["inbounds"]):
+        hop_dash = d["hop_range"].replace(":", "-")
+        hy2_tag = next((ib["tag"] for ib in d["inbounds"]
+                        if ib["type"] == "hysteria2"), "US-Hysteria2")
         A("### Hysteria2 端口跳跃（订阅里没有，要手动加一次）")
         A("")
         A("服务端已经把 `%s/udp` 全部重定向到 Hysteria2 的监听端口，"
@@ -318,11 +365,23 @@ def render_md(d: dict) -> str:
         A("")
         A("```yaml")
         A("# mihomo / Clash Meta —— 注意是 ports（复数），不是 port")
-        A("- name: %s" % next((ib["tag"] for ib in d["inbounds"]
-                              if ib["type"] == "hysteria2"), "JP-Hysteria2"))
+        A("- name: %s" % hy2_tag)
         A("  type: hysteria2")
-        A("  ports: %s" % d["hop_range"].replace(":", "-"))
+        A("  ports: %s" % hop_dash)
         A("  hop-interval: 30")
+        A("```")
+        A("")
+        A("```javascript")
+        A("// Clash Verge Rev / Mihomo 全局扩展脚本（每次刷新订阅自动注入，一劳永逸）")
+        A("function main(config) {")
+        A("  for (const p of config.proxies || []) {")
+        A('    if (p.type === "hysteria2") {')
+        A('      p.ports = "%s";' % hop_dash)
+        A('      p["hop-interval"] = 30;')
+        A("    }")
+        A("  }")
+        A("  return config;")
+        A("}")
         A("```")
         A("")
         A("```json")
@@ -343,8 +402,6 @@ def render_md(d: dict) -> str:
         A("| %s | %s | %s |" % (name,
                                 " | ".join(sup.get(t, "?") for t in cols),
                                 compat_remark(cols, sup)))
-    A("")
-    A("**这张表必须整张给用户。** 只写一半的话，用 Xray 内核的人会以为节点全挂了。")
     A("")
     A("> 表里写「否」的协议，那个节点在该客户端里根本导不进去 —— 不是节点坏了。")
     A("> 想少踩坑就按备注列挑客户端：**备注写着「全部支持」的，上面每一种协议都能用**。")
@@ -372,7 +429,7 @@ def render_md(d: dict) -> str:
             A("")
             A("> %s" % m["note"])
         A("")
-        A("三条读法：")
+        A("三条读法：" if has_short else "两条读法：")
         A("")
         A("1. **延迟差异相对可复现，吞吐不是。** 同一节点重复测，吞吐波动常常大于"
           "节点之间的差异 —— **不要按吞吐选节点**。")
@@ -394,10 +451,15 @@ def render_md(d: dict) -> str:
     A("")
     A("| 端口 | 协议 | 用途 |")
     A("|---|---|---|")
+    A("| %s | TCP | SSH 远程管理 |" % (d.get("ssh_port") or "22"))
+    A("| %s | TCP | ACME 证书申请与续期 |" % (d.get("acme_port") or "80"))
     A("| %s | TCP | 面板（HTTPS） |" % _port_of(d["panel_url"]))
     A("| %s | TCP | 订阅（HTTPS） |" % _port_of(d["sub_url"]))
     for ib in d["inbounds"]:
         A("| %s | %s | %s |" % (ib["port"], ib["transport"], ib["tag"]))
+    hy2_ib = next((ib for ib in d["inbounds"] if ib["type"] == "hysteria2"), None)
+    if d.get("hop_range") and hy2_ib:
+        A("| %s | UDP | Hysteria2 端口跳跃（REDIRECT 到 %s） |" % (d["hop_range"], hy2_ib["port"]))
     A("")
     A("全部端口已写入 `/etc/iptables/rules.v4`，重启后仍生效。")
     A("")
@@ -442,6 +504,9 @@ def render_md(d: dict) -> str:
         "**删掉入站还不够** —— 客户端 config 里残留的协议条目会继续出现在订阅里，"
         "生成一个连不上的死节点。删入站后要同步删 `clients.config` 里对应的键"
         "（SS2022 是 `shadowsocks16`，不是 `shadowsocks`）。",
+        "SQLite ≥3.45 下在面板编辑订阅用户可能写入带空格的 6 字节 `[1, 3]`，"
+        "被误判为 JSONB 导致重启炸核；已安装自愈钩子（`/usr/local/bin/sui-fix-inbounds.sh` "
+        "+ `/etc/systemd/system/s-ui.service.d/10-fix-inbounds.conf`）在启动前自动压缩修复。",
         "本地实测吞吐只能作参考 —— 你的线路、运营商的 QoS、国际出口都会影响结果，"
         "换到手机上再测一次才算数。",
     ]
@@ -508,7 +573,7 @@ color:#6b5200;font-size:14px;margin:12px 0}}
 </head>
 <body><div class="wrap">
 <h1>{title}</h1>
-<p style="color:var(--mute);margin:0 0 8px">数据来自面板 API 与订阅端点实测回读 · 含明文凭据，勿外传</p>
+<p style="color:var(--mute);margin:0 0 8px">{subtitle}</p>
 {body}
 </div>
 <script>
@@ -577,15 +642,26 @@ def render_html(d: dict) -> str:
 
     hy2 = next((ib for ib in d["inbounds"] if ib["type"] == "hysteria2"), None)
     if d.get("hop_range") and hy2:
+        hop_dash = d["hop_range"].replace(":", "-")
         parts.append('<h2>Hysteria2 端口跳跃（订阅里没有，要手动加一次）</h2>')
         parts.append('<div class="card"><p>服务端已经把 <code>%s/udp</code> '
                      '全部重定向到 Hysteria2 的监听端口，但<b>订阅不会带这段配置</b>，'
                      '客户端要自己补：</p>'
                      '<pre><code># mihomo / Clash Meta —— 注意是 ports（复数），不是 port\n'
                      '- name: %s\n  type: hysteria2\n  ports: %s\n  hop-interval: 30\n\n'
+                     '// Clash Verge Rev / Mihomo 全局扩展脚本（每次刷新订阅自动注入）\n'
+                     'function main(config) {\n'
+                     '  for (const p of config.proxies || []) {\n'
+                     '    if (p.type === "hysteria2") {\n'
+                     '      p.ports = "%s";\n'
+                     '      p["hop-interval"] = 30;\n'
+                     '    }\n'
+                     '  }\n'
+                     '  return config;\n'
+                     '}\n\n'
                      '# sing-box\n"server_ports": ["%s"], "hop_interval": "30s"</code></pre>'
                      '</div>' % (esc(d["hop_range"]), esc(hy2["tag"]),
-                                 esc(d["hop_range"].replace(":", "-")), esc(d["hop_range"])))
+                                 esc(hop_dash), esc(hop_dash), esc(d["hop_range"])))
         parts.append('<div class="note">作用：UDP 被按<b>单端口</b>限速时换端口就能绕开 —— '
                      'TUIC 就是死在这上面。实测代价为零'
                      '（固定端口 198ms / 78.4 Mbps，跳端口 207ms / 77.4 Mbps）。</div>')
@@ -601,9 +677,8 @@ def render_html(d: dict) -> str:
         parts.append('<tr><td>%s</td>%s<td style="color:var(--mute)">%s</td></tr>'
                      % (esc(name), cells, esc(compat_remark(cols, sup))))
     parts.append('</table></div>')
-    parts.append('<div class="note">这张表要整张给用户。只写一半的话，'
-                 '用 Xray 内核的人会以为节点全挂了。表里写「否」的协议，'
-                 '那个节点在该客户端里根本导不进去 —— 不是节点坏了。</div>')
+    parts.append('<div class="note">表里写「否」的协议，那个节点在该客户端里根本导不进去 —— '
+                 '不是节点坏了。备注写着「全部支持」的，上面每一种协议都能用。</div>')
 
     m = d.get("measured") or {}
     rows = measured_rows(d, m)
@@ -644,11 +719,16 @@ def render_html(d: dict) -> str:
 
     parts.append('<h2>端口与防火墙</h2><div class="card"><table>')
     parts.append('<tr><th>端口</th><th>协议</th><th>用途</th></tr>')
+    parts.append('<tr><td>%s</td><td>TCP</td><td>SSH 远程管理</td></tr>' % esc(d.get("ssh_port") or "22"))
+    parts.append('<tr><td>%s</td><td>TCP</td><td>ACME 证书申请与续期</td></tr>' % esc(d.get("acme_port") or "80"))
     parts.append('<tr><td>%s</td><td>TCP</td><td>面板 HTTPS</td></tr>' % esc(_port_of(d["panel_url"])))
     parts.append('<tr><td>%s</td><td>TCP</td><td>订阅 HTTPS</td></tr>' % esc(_port_of(d["sub_url"])))
     for ib in d["inbounds"]:
         parts.append('<tr><td>%s</td><td>%s</td><td>%s</td></tr>'
                      % (esc(ib["port"]), esc(ib["transport"]), esc(ib["tag"])))
+    if d.get("hop_range") and hy2:
+        parts.append('<tr><td>%s</td><td>UDP</td><td>Hysteria2 端口跳跃（REDIRECT 到 %s）</td></tr>'
+                     % (esc(d["hop_range"]), esc(hy2["port"])))
     parts.append('</table></div>')
     shared = _shared_ports(d)
     if shared:
@@ -676,18 +756,24 @@ def render_html(d: dict) -> str:
     notes.append('<b>删掉入站还不够</b> —— 客户端 config 里残留的协议条目会继续出现在订阅里，'
                  '生成一个连不上的死节点。删入站后要同步删 <code>clients.config</code> '
                  '里对应的键（SS2022 是 <code>shadowsocks16</code>，不是 <code>shadowsocks</code>）。')
+    notes.append('SQLite ≥3.45 下在面板编辑订阅用户可能写入带空格的 6 字节 <code>[1, 3]</code>，'
+                 '被误判为 JSONB 导致重启炸核；已安装自愈钩子（<code>/usr/local/bin/sui-fix-inbounds.sh</code> '
+                 '+ <code>/etc/systemd/system/s-ui.service.d/10-fix-inbounds.conf</code>）在启动前自动压缩修复。')
     notes.append('本地实测吞吐只能作参考 —— 线路、运营商 QoS、国际出口都会影响结果，'
                  '换到手机上再测一次才算数。')
     parts.append('<h2>注意事项</h2><div class="card"><ol>%s</ol></div>'
                  % "".join("<li>%s</li>" % n for n in notes))
 
+    subtitle = ("数据来自面板 API 与订阅端点实测回读 · 已脱敏（凭据已替换为 &lt;REDACTED&gt;）"
+                if d.get("redacted") else "数据来自面板 API 与订阅端点实测回读 · 含明文凭据，勿外传")
     return HTML_TPL.format(title=H.escape(d["domain"] + " 代理节点部署信息"),
+                           subtitle=subtitle,
                            body="\n".join(parts))
 
 
 # ---------------------------------------------------------------- 入口
 
-def run_remote(cfg: dict, outdir: str) -> int:
+def run_remote(cfg: dict, outdir: str, redact: bool = False) -> int:
     from ssh_run import get_client, put_text, run, env_prefix, fill_from_install_result
 
     cli = get_client(cfg)
@@ -704,8 +790,9 @@ def run_remote(cfg: dict, outdir: str) -> int:
             with open(local_measured, "r", encoding="utf-8", newline="\n") as fh:
                 put_text(cli, fh.read(), remote_dir + "/measured.json")
             # render_report.py 会先找 ../measured.json，再找同目录，所以放哪都行
-        cmd = "cd %s && %s python3 render_report.py --local -o /root" % (
-            remote_dir, env_prefix(cfg))
+        redact_flag = " --redact" if redact else ""
+        cmd = "cd %s && %s python3 render_report.py --local -o /root%s" % (
+            remote_dir, env_prefix(cfg), redact_flag)
         rc, out, err = run(cli, cmd, timeout=300)
         sys.stdout.write(out)
         if err.strip():
@@ -714,10 +801,11 @@ def run_remote(cfg: dict, outdir: str) -> int:
             return rc
 
         os.makedirs(outdir, exist_ok=True)
+        tag = ".redacted" if redact else ""
         sftp = cli.open_sftp()
         try:
             for suffix in (".md", ".html"):
-                remote = "/root/VPS-%s-部署信息%s" % (cfg["DOMAIN"], suffix)
+                remote = "/root/VPS-%s-部署信息%s%s" % (cfg["DOMAIN"], tag, suffix)
                 local = os.path.join(outdir, os.path.basename(remote))
                 sftp.get(remote, local)
                 print("已下载 %s" % local)
@@ -732,19 +820,24 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="生成交付文档")
     ap.add_argument("--local", action="store_true", help="已在 VPS 上")
     ap.add_argument("-o", "--outdir", default=".", help="输出目录")
+    ap.add_argument("--env", help="指定配置文件路径，替代默认 deploy.env")
+    ap.add_argument("--redact", action="store_true", help="脱敏输出（隐藏密码、路径与分享链接凭据）")
     args = ap.parse_args()
+
+    from ssh_run import load_env
+    cfg = load_env(args.env)
 
     on_vps = os.path.exists(SUI_DB)
     if not (args.local or on_vps):
-        from ssh_run import load_env
-        return run_remote(load_env(), os.path.abspath(args.outdir))
+        return run_remote(cfg, os.path.abspath(args.outdir), redact=args.redact)
 
-    from ssh_run import load_env
-    cfg = load_env()
     d = collect(cfg)
+    if args.redact:
+        d = redact_data(d)
 
     os.makedirs(args.outdir, exist_ok=True)
-    base = os.path.join(args.outdir, "VPS-%s-部署信息" % cfg["DOMAIN"])
+    tag = ".redacted" if args.redact else ""
+    base = os.path.join(args.outdir, "VPS-%s-部署信息%s" % (cfg["DOMAIN"], tag))
     with open(base + ".md", "w", encoding="utf-8", newline="\n") as fh:
         fh.write(render_md(d))
     with open(base + ".html", "w", encoding="utf-8", newline="\n") as fh:

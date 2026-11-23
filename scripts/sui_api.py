@@ -71,6 +71,7 @@ class SuiApi:
             self.ctx.check_hostname = False
             self.ctx.verify_mode = ssl.CERT_NONE
         self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(self.cj),
             urllib.request.HTTPSHandler(context=self.ctx),
         )
@@ -254,6 +255,7 @@ def _print(obj):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="S-UI 面板 API 客户端")
+    ap.add_argument("--env", help="指定配置文件路径，替代默认 deploy.env")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("inbounds", "clients", "tls", "settings", "singbox-config", "status", "outbounds"):
         sub.add_parser(name)
@@ -266,8 +268,12 @@ def main() -> int:
     p.add_argument("data")
     args = ap.parse_args()
 
-    api = SuiApi.from_env()
-    api.login()
+    cfg = load_env(args.env)
+    api = SuiApi.from_env(cfg)
+    if args.cmd == "login":
+        api.login(user=args.user, password=args.password, cfg=cfg)
+    else:
+        api.login(cfg=cfg)
 
     if args.cmd == "inbounds":
         for ib in api.inbounds():

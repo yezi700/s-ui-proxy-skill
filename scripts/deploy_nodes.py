@@ -140,6 +140,17 @@ def load_client_config(cid: int) -> dict:
         return {}
 
 
+def merge_client_config(existing: dict, desired: dict) -> tuple[dict, bool]:
+    """合并新协议凭据到已有客户端 config，保留旧键避免密码漂移。"""
+    merged = dict(existing or {})
+    changed = False
+    for k, v in (desired or {}).items():
+        if not merged.get(k):
+            merged[k] = v
+            changed = True
+    return merged, changed
+
+
 # ---------------------------------------------------------------- 节点定义
 
 def node_specs(cfg: dict) -> list:
@@ -427,20 +438,25 @@ def deploy(cfg: dict, dry_run: bool = False) -> int:
         if isinstance(old_ids, str):
             import json as _json
             old_ids = _json.loads(old_ids)
-        if sorted(old_ids) == sorted(ib_ids):
-            print("[client] %s 已存在且 inbounds 一致，跳过" % sub_id)
+        # ⚠️ GET /api/clients 不返回 config 字段，直接回存会把凭据清空，
+        #    随后 UpdateInboundsUsers 里 json_extract(config,'$.anytls')
+        #    拿到 NULL，报 "converting NULL to string is unsupported"。
+        #    所以从 DB 里把 config 读回来补上，并合并新增协议的凭据。
+        existing_cfg = me.get("config") or load_client_config(me["id"])
+        merged_cfg, cfg_changed = merge_client_config(existing_cfg, config)
+        if sorted(old_ids) == sorted(ib_ids) and not cfg_changed:
+            print("[client] %s 已存在且 inbounds/config 一致，跳过" % sub_id)
         else:
-            print("[client] %s 已存在，同步 inbounds %s -> %s" % (sub_id, old_ids, ib_ids))
+            print("[client] %s 已存在，同步 inbounds %s -> %s%s" % (
+                sub_id, old_ids, ib_ids,
+                "（含新增协议凭据）" if cfg_changed else ""))
             if not dry_run:
                 me["inbounds"] = ib_ids
                 me.setdefault("links", [])
-                # ⚠️ GET /api/clients 不返回 config 字段，直接回存会把凭据清空，
-                #    随后 UpdateInboundsUsers 里 json_extract(config,'$.anytls')
-                #    拿到 NULL，报 "converting NULL to string is unsupported"。
-                #    所以从 DB 里把 config 读回来补上。
-                if not me.get("config"):
-                    me["config"] = load_client_config(me["id"])
+                me["config"] = merged_cfg
                 api.save_client(me)
+        if merged_cfg:
+            config = merged_cfg
 
     # ---------------------------------------------------------- 4. 汇总
     print("")
@@ -515,19 +531,20 @@ def run_remote(cfg: dict, argv: list) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="在 S-UI 上创建四个协议节点")
+    ap = argparse.ArgumentParser(description="在 S-UI 上创建协议节点（默认 AnyTLS + Hysteria2）")
     ap.add_argument("--local", action="store_true", help="已在 VPS 上，直接执行")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不写入")
+    ap.add_argument("--env", help="指定配置文件路径，替代默认 deploy.env")
     args = ap.parse_args()
+
+    from ssh_run import load_env
+    cfg = load_env(args.env)
 
     on_vps = os.path.exists(SUI_DB)
     if not (args.local or on_vps):
-        from ssh_run import load_env
-        passthrough = [a for a in sys.argv[1:] if a != "--local"]
-        return run_remote(load_env(), passthrough)
+        passthrough = ["--dry-run"] if args.dry_run else []
+        return run_remote(cfg, passthrough)
 
-    from ssh_run import load_env
-    cfg = load_env()
     if not cfg.get("DOMAIN"):
         sys.stderr.write("deploy.env 缺少 DOMAIN\n")
         return 2

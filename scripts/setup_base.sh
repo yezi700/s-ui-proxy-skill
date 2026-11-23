@@ -31,7 +31,7 @@ HY2_PORT="${HY2_PORT:-2083}"
 # Shadowsocks 端口。⚠️ SS 入站默认带 UDP relay，sing-box 会同时监听 tcp+udp，
 # 只放行 tcp 会让 udp 那个 socket 白开着、静默丢包。留空 = 不部署 SS。
 SS_PORT="${SS_PORT-}"
-HY2_HOP_RANGE="${HY2_HOP_RANGE:-58888:60888}"
+HY2_HOP_RANGE="${HY2_HOP_RANGE-58888:60888}"
 ACME_PORT="${ACME_PORT:-80}"
 # 1 = 屏蔽 IPv6，强制代理仅走 IPv4 出口（默认开启）
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
@@ -40,6 +40,8 @@ DNS_SERVERS="${DNS_SERVERS:-8.8.8.8 8.8.4.4 1.1.1.1}"
 
 # 可选端口的规则片段 —— 空字符串就什么都不加，避免出现「端口没开却写了规则」
 EXTRA_V4=""
+[ -n "${HY2_HOP_RANGE}" ] && EXTRA_V4="${EXTRA_V4}-A INPUT -p udp -m udp --dport ${HY2_HOP_RANGE} -j ACCEPT
+"
 [ -n "${TUIC_PORT}" ] && EXTRA_V4="${EXTRA_V4}-A INPUT -p udp -m udp --dport ${TUIC_PORT} -j ACCEPT
 "
 if [ -n "${REALITY_PORT}" ]; then
@@ -53,6 +55,9 @@ if [ -n "${SS_PORT}" ]; then
 fi
 EXTRA_V4="${EXTRA_V4%$'\n'}"
 
+NAT_HOP_RULE=""
+[ -n "${HY2_HOP_RANGE}" ] && NAT_HOP_RULE="-A PREROUTING -p udp -m udp --dport ${HY2_HOP_RANGE} -j REDIRECT --to-ports ${HY2_PORT}"
+
 echo "########## 参数 ##########"
 cat <<EOF
 SSH_PORT        = ${SSH_PORT}
@@ -64,7 +69,7 @@ TUIC_PORT       = ${TUIC_PORT:-<未启用>} (udp)
 REALITY_PORT    = ${REALITY_PORT:-<未启用>} (tcp)
 HY2_PORT        = ${HY2_PORT} (udp)
 SS_PORT         = ${SS_PORT:-<未启用>} (tcp+udp)
-HY2_HOP_RANGE   = ${HY2_HOP_RANGE} (udp)
+HY2_HOP_RANGE   = ${HY2_HOP_RANGE:-<未启用>} (udp)
 DISABLE_IPV6    = ${DISABLE_IPV6} (1=屏蔽 IPv6，仅 IPv4 出口)
 DNS_SERVERS     = ${DNS_SERVERS}
 EOF
@@ -92,8 +97,13 @@ date
 echo ""
 echo "########## 3. 备份现有 iptables 规则（回滚用） ##########"
 mkdir -p /root/.sui-skill
-cp -f /etc/iptables/rules.v4 /root/.sui-skill/rules.v4.bak 2>/dev/null || true
-cp -f /etc/iptables/rules.v6 /root/.sui-skill/rules.v6.bak 2>/dev/null || true
+if command -v iptables-save >/dev/null 2>&1; then
+  iptables-save > /root/.sui-skill/rules.v4.bak 2>/dev/null || true
+  ip6tables-save > /root/.sui-skill/rules.v6.bak 2>/dev/null || true
+else
+  cp -f /etc/iptables/rules.v4 /root/.sui-skill/rules.v4.bak 2>/dev/null || true
+  cp -f /etc/iptables/rules.v6 /root/.sui-skill/rules.v6.bak 2>/dev/null || true
+fi
 echo "已备份到 /root/.sui-skill/rules.v{4,6}.bak"
 
 echo "########## 4. 写入 IPv4 规则 ##########"
@@ -109,7 +119,6 @@ cat > /etc/iptables/rules.v4 <<EOF
 -A INPUT -p tcp -m tcp --dport ${ACME_PORT} -j ACCEPT
 -A INPUT -p tcp -m tcp --dport ${ANYTLS_PORT} -j ACCEPT
 -A INPUT -p udp -m udp --dport ${HY2_PORT} -j ACCEPT
--A INPUT -p udp -m udp --dport ${HY2_HOP_RANGE} -j ACCEPT
 ${EXTRA_V4}
 -A INPUT -p tcp -m tcp --dport ${SUB_PORT} -j ACCEPT
 -A INPUT -p tcp -m tcp --dport ${PANEL_PORT} -j ACCEPT
@@ -120,7 +129,7 @@ COMMIT
 :INPUT ACCEPT [0:0]
 :OUTPUT ACCEPT [0:0]
 :POSTROUTING ACCEPT [0:0]
--A PREROUTING -p udp -m udp --dport ${HY2_HOP_RANGE} -j REDIRECT --to-ports ${HY2_PORT}
+${NAT_HOP_RULE}
 COMMIT
 EOF
 
@@ -152,7 +161,6 @@ cat > /etc/iptables/rules.v6 <<EOF
 -A INPUT -p tcp -m tcp --dport ${ACME_PORT} -j ACCEPT
 -A INPUT -p tcp -m tcp --dport ${ANYTLS_PORT} -j ACCEPT
 -A INPUT -p udp -m udp --dport ${HY2_PORT} -j ACCEPT
--A INPUT -p udp -m udp --dport ${HY2_HOP_RANGE} -j ACCEPT
 ${EXTRA_V4}
 -A INPUT -p tcp -m tcp --dport ${SUB_PORT} -j ACCEPT
 -A INPUT -p tcp -m tcp --dport ${PANEL_PORT} -j ACCEPT
@@ -163,7 +171,7 @@ COMMIT
 :INPUT ACCEPT [0:0]
 :OUTPUT ACCEPT [0:0]
 :POSTROUTING ACCEPT [0:0]
--A PREROUTING -p udp -m udp --dport ${HY2_HOP_RANGE} -j REDIRECT --to-ports ${HY2_PORT}
+${NAT_HOP_RULE}
 COMMIT
 EOF
 fi
@@ -171,11 +179,16 @@ fi
 echo "########## 6. 应用规则（带 180 秒自动回滚保险） ##########"
 # 万一规则写错把自己锁在外面，180 秒后自动恢复旧规则。
 # 确认能正常登录后，执行： kill "$(cat /root/.sui-skill/fw_rollback.pid)"
-nohup sh -c "sleep 180; iptables-restore < /root/.sui-skill/rules.v4.bak 2>/dev/null; \
-             ip6tables-restore < /root/.sui-skill/rules.v6.bak 2>/dev/null" \
-      >/dev/null 2>&1 &
-echo $! > /root/.sui-skill/fw_rollback.pid
-echo "回滚定时器 PID: $(cat /root/.sui-skill/fw_rollback.pid)（180 秒后触发）"
+if [ -s /root/.sui-skill/rules.v4.bak ]; then
+  nohup sh -c "sleep 180; iptables-restore < /root/.sui-skill/rules.v4.bak 2>/dev/null; \
+               ip6tables-restore < /root/.sui-skill/rules.v6.bak 2>/dev/null" \
+        >/dev/null 2>&1 &
+  echo $! > /root/.sui-skill/fw_rollback.pid
+  echo "回滚定时器 PID: $(cat /root/.sui-skill/fw_rollback.pid)（180 秒后触发）"
+else
+  rm -f /root/.sui-skill/fw_rollback.pid
+  echo "未检测到旧规则文件，跳过自动回滚定时器"
+fi
 
 iptables-restore < /etc/iptables/rules.v4
 ip6tables-restore < /etc/iptables/rules.v6
@@ -194,11 +207,13 @@ if [ "${DISABLE_IPV6}" = "1" ]; then
 
   # ⚠️ 必须先换 DNS：很多 VPS 的 resolv.conf 里混着 IPv6 nameserver，
   #    关掉 IPv6 后解析器会去尝试不可达的服务器，拖慢甚至中断 DNS。
-  cp -a /etc/resolv.conf /root/.sui-skill/resolv.conf.bak 2>/dev/null || true
+  cp -aL /etc/resolv.conf /root/.sui-skill/resolv.conf.bak 2>/dev/null || true
   echo "--- 原 resolv.conf（已备份到 /root/.sui-skill/resolv.conf.bak）---"
-  sed 's/^/    /' /etc/resolv.conf
+  sed 's/^/    /' /etc/resolv.conf 2>/dev/null || true
+  command -v chattr >/dev/null 2>&1 && chattr -i /etc/resolv.conf 2>/dev/null || true
+  [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
   {
-    echo "# 由 3xui-proxy-skill 写入：仅使用 IPv4 DNS（配合 IPv6 屏蔽）"
+    echo "# 由 s-ui-proxy-skill 写入：仅使用 IPv4 DNS（配合 IPv6 屏蔽）"
     for ns in ${DNS_SERVERS}; do echo "nameserver ${ns}"; done
   } > /etc/resolv.conf
   echo "--- 新 resolv.conf ---"
@@ -207,7 +222,7 @@ if [ "${DISABLE_IPV6}" = "1" ]; then
     && echo "    已加 immutable 防覆盖" || true
 
   cat > /etc/sysctl.d/99-disable-ipv6.conf <<'EOF'
-# 由 3xui-proxy-skill 写入：屏蔽 IPv6，代理仅走 IPv4 出口
+# 由 s-ui-proxy-skill 写入：屏蔽 IPv6，代理仅走 IPv4 出口
 # 回滚：rm -f /etc/sysctl.d/99-disable-ipv6.conf && sysctl --system
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
@@ -247,8 +262,14 @@ net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_fastopen = 3
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.netdev_max_backlog = 16384
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
 net.ipv4.tcp_rmem = 4096 87380 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_notsent_lowat = 16384
 fs.file-max = 1000000
 # 跨境线路常见 PMTUD 黑洞：中途设备丢 ICMP frag-needed 时，大包会被静默丢弃，
 # 表现是「握手卡 1~3 秒甚至超时」。开着探测能让内核自己把 MSS 降下来。

@@ -37,8 +37,18 @@ except ImportError:  # 远端执行时（VPS 上）不需要 paramiko，只用�
 
 # ---------------------------------------------------------------- 配置加载
 
-def _candidate_env_files() -> list[str]:
+def _candidate_env_files(env_file: str | None = None) -> list[str]:
     here = os.path.dirname(os.path.abspath(__file__))
+    explicit = env_file or os.environ.get("SUI_ENV")
+    if explicit:
+        candidates = [os.path.abspath(explicit)]
+        if not os.path.isabs(explicit):
+            candidates.append(os.path.abspath(os.path.join(here, "..", explicit)))
+        for p in candidates:
+            if os.path.isfile(p):
+                return [p]
+        sys.stderr.write(f"指定的配置文件不存在：{explicit}\n")
+        raise SystemExit(2)
     return [
         os.path.join(os.getcwd(), "deploy.env"),
         os.path.join(here, "deploy.env"),
@@ -46,11 +56,11 @@ def _candidate_env_files() -> list[str]:
     ]
 
 
-def load_env() -> dict:
+def load_env(env_file: str | None = None) -> dict:
     """读 deploy.env（简单 KEY=VALUE 格式）并叠加真实环境变量。"""
     cfg: dict[str, str] = {}
 
-    for path in _candidate_env_files():
+    for path in _candidate_env_files(env_file):
         path = os.path.abspath(path)
         if not os.path.isfile(path):
             continue
@@ -81,8 +91,7 @@ def load_env() -> dict:
         "SUB_PORT", "SUB_PATH", "SUB_ID",
         # 节点端口
         "ANYTLS_PORT", "TUIC_PORT", "HY2_PORT", "REALITY_PORT", "HY2_HOP_RANGE",
-        "SS_PORT", "SS_METHOD", "SS_PASSWORD", "DEAD_PORTS",
-        "SS_PORT", "SS_METHOD", "ACME_PORT", "SSH_PORT",
+        "SS_PORT", "SS_METHOD", "DEAD_PORTS", "ACME_PORT", "SSH_PORT",
         # Reality 参数
         "REALITY_SNI", "REALITY_PRIV", "REALITY_PUB", "REALITY_SID", "REALITY_UUID",
         # 节点凭据
@@ -258,6 +267,7 @@ def main() -> int:
     ap.add_argument("-p", "--pty", action="store_true", help="分配伪终端")
     ap.add_argument("--no-cleanup", action="store_true",
                     help="执行完不删除远端临时脚本")
+    ap.add_argument("--env", help="指定配置文件路径，替代默认 deploy.env")
     args = ap.parse_args()
 
     if not args.command and not args.file:
@@ -265,7 +275,7 @@ def main() -> int:
     if args.file and not args.file.endswith(".sh"):
         ap.error("-f 仅支持 Bash .sh 文件；Python 编排脚本请在本地直接运行")
 
-    cfg = load_env()
+    cfg = load_env(args.env)
     cli = get_client(cfg)
     try:
         if args.command:

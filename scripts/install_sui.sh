@@ -175,9 +175,17 @@ echo ""
 echo "########## 6. 申请 Let's Encrypt 证书 ##########"
 CERT_OK=0
 if [ -n "$DOMAIN" ]; then
+  ECC_FLAG=""
+  [ -d ~/.acme.sh/"${DOMAIN}_ecc" ] && ECC_FLAG="--ecc"
   if [ -f "${CERT_DIR}/fullchain.pem" ] && [ -f "${CERT_DIR}/privkey.pem" ]; then
     echo "已存在证书，跳过申请：${CERT_DIR}"
     CERT_OK=1
+    if [ -x ~/.acme.sh/acme.sh ] && { [ -d ~/.acme.sh/"${DOMAIN}_ecc" ] || [ -d ~/.acme.sh/"${DOMAIN}" ]; }; then
+      ~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" $ECC_FLAG \
+        --key-file "${CERT_DIR}/privkey.pem" \
+        --fullchain-file "${CERT_DIR}/fullchain.pem" \
+        --reloadcmd "systemctl restart s-ui" 2>&1 | tail -5 || true
+    fi
   else
     if ! command -v ~/.acme.sh/acme.sh >/dev/null 2>&1; then
       echo "安装 acme.sh ..."
@@ -186,8 +194,9 @@ if [ -n "$DOMAIN" ]; then
     if [ -x ~/.acme.sh/acme.sh ]; then
       ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
       ~/.acme.sh/acme.sh --issue -d "$DOMAIN" --standalone --httpport "$ACME_PORT" --force 2>&1 | tail -12
+      [ -d ~/.acme.sh/"${DOMAIN}_ecc" ] && ECC_FLAG="--ecc"
       mkdir -p "$CERT_DIR"
-      ~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" \
+      ~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" $ECC_FLAG \
         --key-file "${CERT_DIR}/privkey.pem" \
         --fullchain-file "${CERT_DIR}/fullchain.pem" \
         --reloadcmd "systemctl restart s-ui" 2>&1 | tail -5
@@ -311,6 +320,32 @@ echo "--- 备份目录 ---"
 ls -lh /root/backups/s-ui/ 2>/dev/null | tail -3
 echo "--- cron ---"
 crontab -l 2>/dev/null | grep sui-backup || echo "⚠️ cron 未写入"
+
+# ---------------------------------------------------------------- 自愈钩子
+echo ""
+echo "########## 8.6 安装 SQLite >= 3.45 JSONB 自愈钩子 ##########"
+# S-UI 1.6.7 + SQLite >= 3.45（Debian 13 等）下，面板编辑用户会写入 6 字节的
+# `[1, 3]`，被 SQLite 误判成 JSONB 导致 json_each 报 malformed JSON，重启炸核。
+# 启动前自动把无效 JSON 的 inbounds 压成紧凑格式 `[1,3]`。
+mkdir -p /usr/local/bin /etc/systemd/system/s-ui.service.d
+cat > /usr/local/bin/sui-fix-inbounds.sh <<'FIXHOOK'
+#!/bin/sh
+DB=/usr/local/s-ui/db/s-ui.db
+[ -f "$DB" ] || exit 0
+command -v sqlite3 >/dev/null 2>&1 || exit 0
+bad=$(sqlite3 "$DB" "select count(*) from clients where json_valid(inbounds)=0;" 2>/dev/null) || exit 0
+[ "${bad:-0}" = "0" ] && exit 0
+sqlite3 "$DB" "update clients set inbounds = cast(replace(cast(inbounds as text),' ','') as blob) where json_valid(inbounds)=0;" 2>/dev/null || true
+exit 0
+FIXHOOK
+chmod 755 /usr/local/bin/sui-fix-inbounds.sh
+cat > /etc/systemd/system/s-ui.service.d/10-fix-inbounds.conf <<'DROPIN'
+[Service]
+# 修复 clients.inbounds 的 6 字节 BLOB 误判（见 /usr/local/bin/sui-fix-inbounds.sh）
+ExecStartPre=-/usr/local/bin/sui-fix-inbounds.sh
+DROPIN
+systemctl daemon-reload
+echo "已写入 /usr/local/bin/sui-fix-inbounds.sh 与 systemd drop-in"
 
 # ---------------------------------------------------------------- 落盘
 echo ""

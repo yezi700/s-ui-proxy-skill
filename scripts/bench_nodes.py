@@ -39,40 +39,58 @@ import tempfile
 import time
 import urllib.request
 
-CTRL = "http://127.0.0.1:9090"
 LAT_URL = "http://www.gstatic.com/generate_204"
-TP_URL = "https://proof.ovh.net/files/%dMb.dat"
+DEFAULT_TP_URL = "https://speed.cloudflare.com/__down?bytes={bytes}"
 NULL = os.devnull
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _api(path, data=None, method="GET", timeout=10):
-    req = urllib.request.Request(CTRL + path,
+def _free_port() -> int:
+    """申请一个本机空闲 TCP 端口，避免与本机已运行的代理冲突。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def format_tp_url(tpl: str, size_mb: int) -> str:
+    """把吞吐测速 URL 模板展开为实际下载链接。"""
+    nbytes = size_mb * 1024 * 1024
+    if "{bytes}" in tpl or "{mb}" in tpl:
+        return tpl.format(bytes=nbytes, mb=size_mb)
+    if "%d" in tpl:
+        return tpl % size_mb
+    return tpl
+
+
+def _api(ctrl_url: str, path: str, data=None, method="GET", timeout=10):
+    req = urllib.request.Request(ctrl_url + path,
                                  data=json.dumps(data).encode() if data else None,
                                  method=method)
     if data:
         req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OPENER.open(req, timeout=timeout) as r:
         body = r.read().decode()
     return json.loads(body) if body else {}
 
 
-def _curl(args, timeout=60):
-    p = subprocess.run(["curl", "-s", "--noproxy", "", "-x", "http://127.0.0.1:7899"]
+def _curl(proxy_url: str, args: list[str], timeout: int = 60) -> str:
+    p = subprocess.run(["curl", "-s", "--noproxy", "", "-x", proxy_url]
                        + args, capture_output=True, text=True, timeout=timeout)
     return p.stdout.strip()
 
 
-def latency() -> int | None:
-    out = _curl(["-o", NULL, "-w", "%{time_total}", "--max-time", "10", LAT_URL], 20)
+def latency(proxy_url: str) -> int | None:
+    out = _curl(proxy_url, ["-o", NULL, "-w", "%{time_total}", "--max-time", "10", LAT_URL], 20)
     try:
         return round(float(out) * 1000)
     except ValueError:
         return None
 
 
-def throughput(size_mb: int) -> float | None:
-    out = _curl(["-o", NULL, "-w", "%{speed_download}",
-                 "--max-time", str(max(30, size_mb * 3)), TP_URL % size_mb],
+def throughput(proxy_url: str, size_mb: int, tp_url: str = DEFAULT_TP_URL) -> float | None:
+    url = format_tp_url(tp_url, size_mb)
+    out = _curl(proxy_url, ["-o", NULL, "-w", "%{speed_download}",
+                            "--max-time", str(max(30, size_mb * 3)), url],
                 timeout=max(40, size_mb * 3))
     try:
         return round(float(out) * 8 / 1e6, 1)
@@ -80,14 +98,15 @@ def throughput(size_mb: int) -> float | None:
         return None
 
 
-CONFIG_HEAD = """\
-mixed-port: 7899
-allow-lan: false
-mode: global
-log-level: error
-ipv6: false
-external-controller: 127.0.0.1:9090
-"""
+def make_config_head(mixed_port: int, ctrl_port: int) -> str:
+    return (
+        f"mixed-port: {mixed_port}\n"
+        "allow-lan: false\n"
+        "mode: global\n"
+        "log-level: error\n"
+        "ipv6: false\n"
+        f"external-controller: 127.0.0.1:{ctrl_port}\n"
+    )
 
 
 def fetch_proxies(sub_url: str) -> str:
@@ -97,7 +116,7 @@ def fetch_proxies(sub_url: str) -> str:
     按行切比解析整个 YAML 稳（也更少依赖）。缩进 4 空格是 mihomo 的输出约定。
     """
     req = urllib.request.Request(sub_url, headers={"User-Agent": "clash.meta"})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with _OPENER.open(req, timeout=30) as r:
         text = r.read().decode("utf-8", "replace")
     out, inside = [], False
     for line in text.splitlines():
@@ -114,13 +133,13 @@ def fetch_proxies(sub_url: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def wait_api(proc, seconds=25) -> bool:
+def wait_api(ctrl_url: str, proc, seconds=25) -> bool:
     deadline = time.time() + seconds
     while time.time() < deadline:
         if proc.poll() is not None:
             return False
         try:
-            _api("/version", timeout=2)
+            _api(ctrl_url, "/version", timeout=2)
             return True
         except Exception:  # noqa: BLE001
             time.sleep(0.4)
@@ -133,12 +152,21 @@ def main() -> int:
     ap.add_argument("--mihomo", required=True, help="mihomo 可执行文件路径")
     ap.add_argument("--rounds", type=int, default=3, help="延迟采样轮次（默认 3）")
     ap.add_argument("--size", type=int, default=100, help="吞吐测试文件大小 MB，0=跳过")
+    ap.add_argument("--tp-url", default=DEFAULT_TP_URL,
+                    help="吞吐测试 URL 模板（支持 {bytes} / {mb} / %%d，默认 Cloudflare 测速源）")
     ap.add_argument("--out", default="", help="结果写入的 JSON 路径")
     args = ap.parse_args()
 
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
               "http_proxy", "https_proxy", "all_proxy"):
         os.environ.pop(k, None)
+
+    mixed_port = _free_port()
+    ctrl_port = _free_port()
+    while ctrl_port == mixed_port:
+        ctrl_port = _free_port()
+    ctrl_url = f"http://127.0.0.1:{ctrl_port}"
+    proxy_url = f"http://127.0.0.1:{mixed_port}"
 
     work = tempfile.mkdtemp(prefix="bench-")
     try:
@@ -148,16 +176,16 @@ def main() -> int:
         shutil.rmtree(work, ignore_errors=True)
         return 1
     with open(os.path.join(work, "config.yaml"), "w", encoding="utf-8") as fh:
-        fh.write(CONFIG_HEAD + body + "rules:\n  - MATCH,GLOBAL\n")
+        fh.write(make_config_head(mixed_port, ctrl_port) + body + "rules:\n  - MATCH,GLOBAL\n")
 
     proc = subprocess.Popen([args.mihomo, "-d", work, "-f",
                              os.path.join(work, "config.yaml")],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        if not wait_api(proc):
+        if not wait_api(ctrl_url, proc):
             print("mihomo 起不来（检查 --mihomo 路径，或订阅地址是否可达）", file=sys.stderr)
             return 1
-        nodes = [n for n in (_api("/proxies/GLOBAL").get("all") or [])
+        nodes = [n for n in (_api(ctrl_url, "/proxies/GLOBAL").get("all") or [])
                  if n not in ("DIRECT", "REJECT", "COMPATIBLE", "PASS", "GLOBAL")]
         if not nodes:
             print("订阅里没解析出节点", file=sys.stderr)
@@ -166,14 +194,13 @@ def main() -> int:
 
         res = {}
         for n in nodes:
-            _api("/proxies/GLOBAL", {"name": n}, "PUT")
-            latency()  # 预热，丢掉
+            _api(ctrl_url, "/proxies/GLOBAL", {"name": n}, "PUT")
+            latency(proxy_url)  # 预热，丢掉
             lat = []
             for _ in range(args.rounds):
-                lat.append(latency())
-            mb = throughput(args.size) if args.size else None
+                lat.append(latency(proxy_url))
+            mb = throughput(proxy_url, args.size, args.tp_url) if args.size else None
             res[n] = {"latency_ms": lat, "mbps": mb}
-            ok = [x for x in lat if x]
             print("  %-28s 延迟 %-22s 吞吐 %s"
                   % (n, "/".join(str(x) for x in lat),
                      ("%.1f Mbps" % mb) if mb else "—"), flush=True)

@@ -181,6 +181,55 @@ class TestLoadEnv(unittest.TestCase):
         self.assertEqual(cfg["DOMAIN"], "a.com")
         self.assertEqual(cfg["PANEL_PORT"], "46821")
 
+    def test_explicit_env_file_and_sui_env(self):
+        path = self._write("DOMAIN=us.example.com\nNODE_PREFIX=US\n")
+        try:
+            cfg = ssh_run.load_env(path)
+            self.assertEqual(cfg["DOMAIN"], "us.example.com")
+            self.assertEqual(cfg["NODE_PREFIX"], "US")
+
+            old_env = os.environ.get("SUI_ENV")
+            os.environ["SUI_ENV"] = path
+            try:
+                cfg2 = ssh_run.load_env()
+                self.assertEqual(cfg2["DOMAIN"], "us.example.com")
+            finally:
+                if old_env is None:
+                    os.environ.pop("SUI_ENV", None)
+                else:
+                    os.environ["SUI_ENV"] = old_env
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def test_missing_explicit_env_file_exits(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            ssh_run.load_env("/nonexistent/missing-sui.env")
+        self.assertEqual(cm.exception.code, 2)
+
+
+class TestDeployMerge(unittest.TestCase):
+    def test_merge_client_config_adds_new_preserves_existing(self):
+        existing = {"anytls": {"name": "us", "password": "keep"}}
+        desired = {
+            "anytls": {"name": "us", "password": "new_should_not_overwrite"},
+            "vless": {"name": "us", "uuid": "u-1", "flow": "xtls-rprx-vision"},
+        }
+        merged, changed = deploy_nodes.merge_client_config(existing, desired)
+        self.assertTrue(changed)
+        self.assertEqual(merged["anytls"]["password"], "keep")
+        self.assertEqual(merged["vless"]["uuid"], "u-1")
+
+    def test_merge_client_config_unchanged_when_complete(self):
+        existing = {"anytls": {"password": "a"}, "hysteria2": {"password": "b"}}
+        merged, changed = deploy_nodes.merge_client_config(existing, {"anytls": {"password": "x"}})
+        self.assertFalse(changed)
+        self.assertEqual(merged["anytls"]["password"], "a")
+
 
 # ---------------------------------------------------------------- 链接解析
 
@@ -338,6 +387,20 @@ class TestSuiApi(unittest.TestCase):
         self.assertEqual(captured["data"]["subShowInfo"], "true")
         self.assertEqual(captured["data"]["subPort"], "2096")
 
+    def test_opener_bypasses_system_proxy(self):
+        import urllib.request
+        old = os.environ.get("HTTPS_PROXY")
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9999"
+        try:
+            api = sui_api.SuiApi("https://example.com:46821/abc")
+            handlers = [h for h in api.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertEqual(handlers, [], "SuiApi opener 不应包含 ProxyHandler")
+        finally:
+            if old is None:
+                os.environ.pop("HTTPS_PROXY", None)
+            else:
+                os.environ["HTTPS_PROXY"] = old
+
 
 # ---------------------------------------------------------------- 端口轮换
 
@@ -494,6 +557,93 @@ class TestPortRotation(unittest.TestCase):
         ])
         self.assertEqual(self.cp.parse_listen(text), {8443, 2053, 22})
 
+    def test_firewall_protos_and_hy2_nat_helpers(self):
+        self.assertEqual(self.rp.firewall_protos("shadowsocks", "tcp"), ["tcp", "udp"])
+        self.assertEqual(self.rp.firewall_protos("anytls", "tcp"), ["tcp"])
+        self.assertEqual(self.rp.firewall_protos("hysteria2", "udp"), ["udp"])
+
+        del_cmd, check_cmd, add_cmd = self.rp.hy2_nat_commands(2083, 9443, "58888:60888")
+        self.assertIn("PREROUTING", del_cmd)
+        self.assertIn("--dport 58888:60888", del_cmd)
+        self.assertIn("--to-ports 2083", del_cmd)
+        self.assertIn("--to-ports 9443", check_cmd)
+        self.assertIn("-A PREROUTING", add_cmd)
+
+        self.assertEqual(self.rp.update_tag_port("US-Hysteria2-2083", 2083, 9443), "US-Hysteria2-9443")
+        self.assertEqual(self.rp.update_tag_port("S2083-AnyTLS-2083", 2083, 8443), "S2083-AnyTLS-8443")
+
+
+class TestBenchAndReport(unittest.TestCase):
+    def _sample_data(self, with_short=False):
+        measured = {
+            "client": "mihomo",
+            "latency_ms": {"US-AnyTLS-8443": [180, 190, 200]},
+            "throughput_mbps_sustained_100mb": {"US-AnyTLS-8443": [50.0]},
+        }
+        if with_short:
+            measured["throughput_mbps"] = {"US-AnyTLS-8443": [12.0, 15.0, 18.0]}
+        return {
+            "domain": "us.example.com",
+            "panel_url": "https://us.example.com:46821/secretpanel/",
+            "panel_user": "admin",
+            "panel_pass": "SuperSecret123",
+            "sub_url": "https://us.example.com:2096/secretsub/us",
+            "sub_clash": "https://us.example.com:2096/secretsub/us?format=clash",
+            "sub_json": "https://us.example.com:2096/secretsub/us?format=json",
+            "ssh_port": "22",
+            "acme_port": "80",
+            "inbounds": [
+                {"tag": "US-AnyTLS-8443", "type": "anytls", "label": "AnyTLS",
+                 "transport": "TCP", "port": 8443, "tls_id": 1, "users": 1, "desc": "主力"},
+                {"tag": "US-Hysteria2-2083", "type": "hysteria2", "label": "Hysteria2",
+                 "transport": "UDP", "port": 2083, "tls_id": 1, "users": 1, "desc": "高速"},
+            ],
+            "hop_range": "58888:60888",
+            "links": ["anytls://SuperNodePw@us.example.com:8443?security=tls&sni=us.example.com#US-AnyTLS-8443"],
+            "tls": [],
+            "server_ip": "203.0.113.10",
+            "measured": measured,
+        }
+
+    def test_bench_tp_url_and_opener(self):
+        import urllib.request
+        import bench_nodes
+        self.assertTrue(bench_nodes.format_tp_url(bench_nodes.DEFAULT_TP_URL, 100).endswith("bytes=104857600"))
+        self.assertEqual(bench_nodes.format_tp_url("https://proof.ovh.net/files/%dMb.dat", 100),
+                         "https://proof.ovh.net/files/100Mb.dat")
+        handlers = [h for h in bench_nodes._OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(handlers, [], "bench_nodes._OPENER 不应包含 ProxyHandler")
+
+    def test_report_content_and_read_tips(self):
+        d = self._sample_data(with_short=False)
+        md = render_report.render_md(d)
+        html = render_report.render_html(d)
+        for text in (md, html):
+            self.assertNotIn("这张表必须整张给用户", text)
+            self.assertNotIn("这张表要整张给用户", text)
+            self.assertIn("58888:60888", text)
+            self.assertIn("80", text)
+            self.assertIn("22", text)
+            self.assertIn("sui-fix-inbounds.sh", text)
+            self.assertIn('p.type === "hysteria2"', text)
+        self.assertIn("两条读法：", md)
+        self.assertNotIn("三条读法：", md)
+
+        md3 = render_report.render_md(self._sample_data(with_short=True))
+        self.assertIn("三条读法：", md3)
+
+    def test_redact_data_masks_secrets(self):
+        d = self._sample_data()
+        rd = render_report.redact_data(d)
+        md = render_report.render_md(rd)
+        html = render_report.render_html(rd)
+        for secret in ("SuperSecret123", "secretpanel", "secretsub", "SuperNodePw"):
+            self.assertNotIn(secret, md)
+            self.assertNotIn(secret, html)
+        self.assertIn("<REDACTED>", md)
+        self.assertIn("&lt;REDACTED&gt;", html)
+        self.assertEqual(d["panel_pass"], "SuperSecret123")
+
 
 # ---------------------------------------------------------------- 文档一致性
 
@@ -647,6 +797,22 @@ class TestScripts(unittest.TestCase):
 
         self.assertEqual(missing, {},
                          "这些键没进 load_env 白名单，环境变量覆盖会失效：%s" % missing)
+
+    def test_install_sui_has_jsonb_hook_and_reloadcmd(self):
+        path = os.path.join(ROOT, "scripts", "install_sui.sh")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("sui-fix-inbounds.sh", text)
+        self.assertIn("10-fix-inbounds.conf", text)
+        self.assertIn("json_valid(inbounds)", text)
+        self.assertIn('--reloadcmd "systemctl restart s-ui"', text)
+
+    def test_setup_base_no_stale_comments_and_hop_override(self):
+        path = os.path.join(ROOT, "scripts", "setup_base.sh")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn("3xui-proxy-skill", text)
+        self.assertIn('HY2_HOP_RANGE="${HY2_HOP_RANGE-58888:60888}"', text)
 
 
 if __name__ == "__main__":

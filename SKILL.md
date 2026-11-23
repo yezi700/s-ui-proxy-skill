@@ -4,7 +4,7 @@ description: 在全新 VPS 上部署 S-UI（sing-box 内核）面板与抗封锁
 metadata:
   description_zh: 在 VPS 上部署 S-UI（sing-box）面板与 AnyTLS / Hysteria2 / Reality / Shadowsocks 节点
   description_en: Deploy an S-UI (sing-box) panel with AnyTLS, Hysteria2, VLESS-Reality and Shadowsocks 2022 nodes
-  version: 1.3.0
+  version: 1.4.0
 ---
 
 # S-UI 代理节点部署
@@ -127,6 +127,9 @@ $EDITOR deploy.env
 ```
 
 所有脚本都从 `deploy.env`（或同名环境变量）读配置。
+管理多台 VPS 时，可以把配置分开放进 `envs/`（已在 `.gitignore` 中排除），
+再通过 `--env envs/us.env` 或环境变量 `SUI_ENV=envs/us.env` 指定（`ssh_run.py`、`sui_api.py`、
+`deploy_nodes.py`、`check_ports.py`、`rotate_port.py`、`render_report.py` 均支持 `--env`）。
 **行内注释会被正确剥离**（`ANYTLS_PORT=8443  # TCP` 解析为 `8443`），可以放心加注释。
 
 ### Step 1 · 探测环境
@@ -144,7 +147,14 @@ python scripts/ssh_run.py -c "systemctl is-active s-ui 2>/dev/null || echo 's-ui
 python scripts/ssh_run.py -f scripts/setup_base.sh
 ```
 
-五件事：设时区 → 装依赖 → iptables 白名单 → 屏蔽 IPv6（可选）→ 启用 BBR。
+五件事：设时区 → 装依赖 → iptables 白名单 → 屏蔽 IPv6（可选）→ 启用 BBR + 网络缓冲区与 journald 上限。
+
+脚本应用新防火墙规则前会建立 180 秒自动回滚定时器（`fw_rollback.pid`）。
+跑完后立即确认 SSH 仍能连上，然后删掉回滚定时器，避免 3 分钟后把旧规则还原回来：
+
+```bash
+python scripts/ssh_run.py -c 'kill "$(cat /root/.sui-skill/fw_rollback.pid)" 2>/dev/null || true'
+```
 
 ⚠️ **不要用 UFW**：Debian 12+ 上 `ufw` 与 `iptables-persistent` 互斥，
 装了会把后者卸掉并留下残缺规则。用纯 iptables。
@@ -166,8 +176,9 @@ python scripts/ssh_run.py -f scripts/install_sui.sh
 1. 下载 `s-ui-linux-<arch>.tar.gz` 并解压到 `/usr/local/s-ui`
 2. 首次启动生成 `db/s-ui.db`（默认端口可能冲突，起不来是正常的）
 3. 直接改 settings 表：面板端口/路径、订阅端口/路径、时区、订阅格式开关
-4. acme.sh 申请 Let's Encrypt 证书，写入面板与订阅的 HTTPS 配置
+4. acme.sh 申请 Let's Encrypt 证书，写入面板与订阅的 HTTPS 配置（复用旧证书时也会自动修正 `reloadcmd` 为 `systemctl restart s-ui`）
 5. 重启并改掉默认的 `admin/admin`
+6. 写入每日 WAL DB 备份 cron 与 SQLite ≥3.45 JSONB 自愈钩子（`sui-fix-inbounds.sh`，见 `pitfalls §2.10`）
 
 结果落在 `/usr/local/s-ui/install-result.env`，脚本会打印。
 
@@ -192,8 +203,8 @@ python scripts/deploy_nodes.py
 节点集完全可配：`REALITY_PORT` / `SS_PORT` / `TUIC_PORT` 不填（或留空）就不生成对应节点
 （客户端 `config` 里对应的键也不会写 —— 多写一条会在订阅里生成死节点），
 `setup_base.sh` 的防火墙规则也跟着走 —— 不会出现「建了节点但端口没开」的半成品。
-已经部署过的机器要增减节点，改完 `deploy.env` 重跑本脚本即可（幂等），
-多余的入站用 `prune_vps.py` 式的做法清掉。
+已经部署过的机器要增减节点，改完 `deploy.env` 重跑本脚本即可（幂等，新增协议凭据会自动合并进客户端配置）；
+多余的入站可在面板删除或调 `sui_api.del_inbound("<tag>")`，并同步清理 `clients.config`（见 `pitfalls §3.11`）。
 
 Reality 密钥对用 `openssl genpkey -algorithm X25519` 生成，
 取 PKCS8/SPKI DER 的末 32 字节转 base64url —— 与 Xray 的 `privateKey` 格式一致。
@@ -204,7 +215,7 @@ Reality 密钥对用 `openssl genpkey -algorithm X25519` 生成，
 python scripts/ssh_run.py -f scripts/verify_nodes.sh
 ```
 
-检查 15 项：服务状态、各节点端口监听（SS 的 tcp+udp 两个都查）、
+检查 15+ 项：服务状态、各节点端口监听（SS 的 tcp+udp 两个都查）、
 每个入站的 users 注入、SS 的 method 与 psk 字节数、TUIC 的 alpn（有才查）、
 三格式订阅可读、Clash YAML 含 `udp: true`、订阅响应头、证书有效期。
 
@@ -236,13 +247,15 @@ python scripts/bench_nodes.py --sub ... --mihomo ... --size 0
 
 ```bash
 python scripts/render_report.py -o .
+# 需要脱敏版用于外发或排查时：
+python scripts/render_report.py --redact -o .
 
 # 之后定期体检，端口失效就轮换
 python scripts/check_ports.py
 python scripts/rotate_port.py --node <节点>
 ```
 
-生成 `VPS-<域名>-部署信息.md` 与 `.html`（带复制按钮），数据全部来自实测回读。
+生成 `VPS-<域名>-部署信息.md` 与 `.html`（带复制按钮），数据全部来自实测回读；加 `--redact` 会生成隐藏密码、路径与分享链接凭据的 `.redacted` 副本。
 
 **兼容性矩阵必须整张给出**，不能只写一行：
 
@@ -313,8 +326,8 @@ crontab -l | grep sui-backup
 ```
 
 `setup_base.sh` 已内置 journal 上限（150M），`install_sui.sh` 已内置每日 DB 备份
-（04:17，保留 7 天）。但如果是从旧面板迁移过来的机器，这两项**不会自动补上**，
-需要手工确认一次。
+（04:17，保留 7 天）和 SQLite ≥3.45 JSONB 自愈钩子（`/usr/local/bin/sui-fix-inbounds.sh`，见 `pitfalls §2.10`）。
+但如果是从旧面板迁移或早期脚本部署的机器，这几项需要手工确认一次。
 
 **防火墙审计**（迁移场景必做）：
 
@@ -406,12 +419,12 @@ references/pitfalls.md  →  开头的「症状速查」表格
 | `scripts/ssh_run.py` | 通用 SSH 执行器（跑单条命令或整个脚本，自动注入 deploy.env） |
 | `scripts/sui_api.py` | 面板 API 客户端（Cookie 认证 + Origin 头；也可当 CLI 用） |
 | `scripts/setup_base.sh` | 系统基线：时区、依赖、iptables 白名单、屏蔽 IPv6、BBR |
-| `scripts/install_sui.sh` | 非交互安装 S-UI + ACME 证书 + 改默认密码（改完自动回读验证） |
-| `scripts/deploy_nodes.py` | 创建入站 + 订阅用户（幂等；默认 4 个节点，TUIC/SS 可关） |
-| `scripts/rotate_port.py` | 一键给节点换端口（改入站 + 放行防火墙 + 验证监听） |
-| `scripts/verify_nodes.sh` | 端到端验证（17 项检查，含端口跳跃规则；明确标注验证不了防火墙） |
+| `scripts/install_sui.sh` | 非交互安装 S-UI + ACME 证书 + 改默认密码 + DB 备份与 JSONB 自愈钩子 |
+| `scripts/deploy_nodes.py` | 创建入站 + 订阅用户（幂等；默认 2 个节点 AnyTLS+Hy2，其余按需） |
+| `scripts/rotate_port.py` | 一键给节点换端口（改入站 + 放行防火墙 + 同步 Hy2 NAT + 验证监听） |
+| `scripts/verify_nodes.sh` | 端到端验证（15+ 项检查，含端口跳跃规则；明确标注验证不了防火墙） |
 | `scripts/bench_nodes.py` | 本机真机拨测：按订阅逐个节点量延迟 + 100MB 持续吞吐 |
-| `scripts/render_report.py` | 生成交付文档 `.md` / `.html`（数据实测回读，可选带实测记录） |
+| `scripts/render_report.py` | 生成交付文档 `.md` / `.html`（支持 `--env` 与 `--redact` 脱敏输出） |
 
 > `render_report.py` 会读根目录的 `measured.json`（gitignored）生成「实测记录」一节。
 > 没有这个文件就整节省略 —— 宁可少写一节，也不要编造吞吐数字。
@@ -443,8 +456,9 @@ python scripts/rotate_port.py --node <节点>
 2. 装 S-UI 时先用**不冲突的端口**（面板 2095、订阅 2097），验证面板能起。
 3. `deploy_nodes.py` 会避开 3x-ui 已占用的端口；确认新节点可用后再停 3x-ui：
    `systemctl disable --now x-ui`
-4. 把 S-UI 的端口改回正式值，`systemctl restart s-ui`。
-5. 回退只需：`systemctl enable --now x-ui && systemctl disable --now s-ui`。
+4. 确认 `acme.sh` 续期重载命令已更新为 `systemctl restart s-ui`（`install_sui.sh` 会自动更新，见 `pitfalls §4.3`）。
+5. 把 S-UI 的端口改回正式值，`systemctl restart s-ui`。
+6. 回退只需：`systemctl enable --now x-ui && systemctl disable --now s-ui`。
 
 ## 风格要求
 

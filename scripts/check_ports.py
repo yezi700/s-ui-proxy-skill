@@ -188,9 +188,10 @@ def main() -> int:
     ap.add_argument("--retries", type=int, default=1, help="重试次数")
     ap.add_argument("--no-ssh", action="store_true", help="跳过服务端对照")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("--env", help="指定配置文件路径，替代默认 deploy.env")
     args = ap.parse_args()
 
-    cfg = load_env()
+    cfg = load_env(args.env)
     host = cfg.get("SERVER_IP") or cfg.get("VPS_HOST")
     if not host:
         sys.stderr.write("deploy.env 缺少 SERVER_IP / VPS_HOST\n")

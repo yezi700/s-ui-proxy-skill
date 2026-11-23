@@ -1,5 +1,7 @@
 # 凭据与本地文件 —— 绝对不要提交
 deploy.env
+deploy.*.env
+envs/
 .env
 *.env.local
 node-credentials.json

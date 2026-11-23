@@ -42,6 +42,7 @@
 | sing-box 订阅整份解析失败 `unknown outbound type` | 面板里有 naive 入站 | §6.11 |
 | 脚本连面板 502，但 curl 能通 | 本机系统代理被 urllib 吃掉了 | §8.6 |
 | 测速结果全是 0.0 Mbps | `-o /dev/null` 在 Windows 上写失败 | §8.7 |
+| 面板看着正常，重启后核心起不来 / `malformed JSON` | SQLite ≥3.45 误判 6 字节 JSONB | §2.10 |
 
 **排查顺序**：先分清是哪一层 —— 服务端在跑？端口通？协议握手成功？
 三层验证见 §7.1，不要一上来就重装面板。
@@ -300,6 +301,34 @@ curl -sk --resolve <域名>:<面板端口>:127.0.0.1 \
 改完**必须回读验证**（新密码能登进去），别信空响应。
 `install_sui.sh` 现在会自动验证，失败时打红字并给出补救命令。
 
+### 2.10 SQLite ≥ 3.45 把 6 字节 clients.inbounds 误判成 JSONB（重启炸核）
+
+**现象**
+
+在面板里执行过「编辑订阅用户」后，面板本身能打开、看着一切正常，但一旦 `systemctl restart s-ui`，sing-box 核心直接起不来，或者面板再也生成不出 `singbox-config`；日志或 `json_each()` 报 `malformed JSON`。
+
+**根因**
+
+Debian 13 自带 SQLite 3.46+。当 `clients.inbounds` 以 BLOB 存储时，若面板写入带空格的 **6 字节** JSON 数组（例如 `[1, 3]` 或带换行的 6 字节数组），SQLite ≥ 3.45 的 JSON 函数会按首字节等特征将其误判为 JSONB 二进制格式，`json_valid(inbounds)` 返回 `0`，导致 S-UI 组装核心配置失败。
+
+**排查**
+
+```bash
+sqlite3 /usr/local/s-ui/db/s-ui.db 'select id, name, hex(inbounds), json_valid(inbounds) from clients;'
+```
+
+最后一列是 `0` 就说明已经中招。
+
+**修复（已固化进 `install_sui.sh`）**
+
+`install_sui.sh` 会自动安装 `/usr/local/bin/sui-fix-inbounds.sh` 与 systemd drop-in `/etc/systemd/system/s-ui.service.d/10-fix-inbounds.conf`（`ExecStartPre=-/usr/local/bin/sui-fix-inbounds.sh`），每次启动 `s-ui` 前自动把 `json_valid(inbounds)=0` 的记录压缩成紧凑 JSON（如 `[1,3]`）：
+
+```bash
+sqlite3 /usr/local/s-ui/db/s-ui.db \
+  "update clients set inbounds = cast(replace(cast(inbounds as text),' ','') as blob) where json_valid(inbounds)=0;"
+systemctl restart s-ui
+```
+
 ---
 
 ## §3 面板 API
@@ -548,13 +577,19 @@ CRYPTO_ERROR 0x178 (local): tls: server did not select an ALPN protocol
 ### 4.3 acme.sh 的 reloadcmd 要指向 s-ui
 
 ```bash
-~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" \
+~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" --ecc \
   --key-file /root/cert/$DOMAIN/privkey.pem \
   --fullchain-file /root/cert/$DOMAIN/fullchain.pem \
   --reloadcmd "systemctl restart s-ui"
 ```
 
 不设 `reloadcmd` 的话证书续期后进程还在用旧证书，直到下次重启。
+
+**从 3x-ui 迁移时的暗坑**：如果机器上已有 `/root/cert/$DOMAIN/`（旧面板签发的证书），直接跳过签发会留下旧的 `Le_ReloadCmd='systemctl restart x-ui'` —— 下个月证书自动续期后，`s-ui` 不会重载新证书，到期当天直接断连。`install_sui.sh` 在检测到复用已有证书时会自动重跑 `--install-cert` 把 `reloadcmd` 修正为 `systemctl restart s-ui`（含 `--ecc` 判断）；手动排查可看：
+
+```bash
+grep Le_ReloadCmd /root/.acme.sh/${DOMAIN}*/${DOMAIN}.conf
+```
 
 ---
 
@@ -1124,8 +1159,8 @@ ps -eo pid,args | grep -F "[s]leep 180"
 
 ### 8.6 本机装了系统代理，`sui_api` 会 502
 
-这台机器上 `HTTPS_PROXY` 是全局设的（Clash Verge 的混合端口，不是 10808）。
-Python 的 `urllib` **默认读环境变量**，于是访问面板时被塞进代理，
+这台机器上 `HTTPS_PROXY` 或 Windows 注册表系统代理常指向本地代理端口。
+Python 的 `urllib` **默认会读环境变量与 Windows 注册表代理**，于是访问面板或拉取订阅时被塞进代理，
 代理不认识这个域名/端口，返回：
 
 ```
@@ -1134,13 +1169,7 @@ urllib.error.URLError: <urlopen error Tunnel connection failed: 502 Bad Gateway>
 
 而 `curl` 加了 `-x` 时不受影响，所以「curl 能通、脚本不通」很容易误判成面板问题。
 
-**修法**：在脚本里显式清掉，别指望 `no_proxy`：
-
-```python
-for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-          "http_proxy", "https_proxy", "all_proxy"):
-    os.environ.pop(k, None)
-```
+**修法**：用 `urllib.request.build_opener(urllib.request.ProxyHandler({}))` 从 opener 层彻底绕过系统代理（只靠 `os.environ.pop()` 拦不住 Windows 注册表代理）。`sui_api.py`、`bench_nodes.py`、`render_report.py` 现已全部内置 `ProxyHandler({})`。
 
 反向的坑也要注意：**测速时要清掉 `--noproxy '*'`**，否则 curl 会走本机代理，
 量到的是别的线路的带宽（表现为 connect=0.000000s，那是连到 127.0.0.1 了）。
