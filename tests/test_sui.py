@@ -255,6 +255,105 @@ class TestLinkParams(unittest.TestCase):
         self.assertEqual(p["params"], {})
 
 
+# ---------------------------------------------------------------- 分享链接 / 多入站兜底
+
+class TestClientLinksAndFallback(unittest.TestCase):
+    """2026-11-28 实机踩出来的两个坑，都锁在这里：
+
+    1. 绑 ≥2 个入站时面板保存必报 `malformed JSON`（内嵌 SQLite 把数组 BLOB 当 JSONB），
+       deploy_nodes 必须退化成「先存 1 个 + DB 直写」。
+    2. `clients.links` 是落库字段，base64 订阅只认它 —— 兜底后必须重建 links，
+       否则 v2rayN 里只有一个节点；hy2 还要带 `mport` 才有端口跳跃。
+    """
+
+    IB_HY2 = {"tag": "US-Hysteria2-2083", "type": "hysteria2", "listen_port": 2083}
+    IB_ANYTLS = {"tag": "US-AnyTLS-8443", "type": "anytls", "listen_port": 8443}
+    CONF = {"anytls": {"password": "pw-a"}, "hysteria2": {"password": "pw-h"}}
+
+    # ---------------------------------------------------------- build_link
+
+    def test_anytls_link(self):
+        self.assertEqual(
+            deploy_nodes.build_link(self.IB_ANYTLS, self.CONF, "us.example.com"),
+            "anytls://pw-a@us.example.com:8443?security=tls&sni=us.example.com#US-AnyTLS-8443")
+
+    def test_hy2_link_carries_mport(self):
+        uri = deploy_nodes.build_link(self.IB_HY2, self.CONF, "us.example.com", "58888:60888")
+        self.assertIn("mport=58888-60888", uri)          # ':' → '-'，v2rayN 认这个形式
+        self.assertIn("fastopen=0", uri)
+        self.assertTrue(uri.startswith("hysteria2://pw-h@us.example.com:2083?"))
+
+    def test_hy2_link_without_hop(self):
+        uri = deploy_nodes.build_link(self.IB_HY2, self.CONF, "us.example.com", "")
+        self.assertNotIn("mport", uri)
+
+    def test_unsupported_protocol_returns_none(self):
+        ib = {"tag": "US-VLESS-2053", "type": "vless", "listen_port": 2053}
+        self.assertIsNone(deploy_nodes.build_link(ib, {"vless": {"password": "x"}}, "us.example.com"))
+
+    def test_missing_password_returns_none(self):
+        self.assertIsNone(deploy_nodes.build_link(self.IB_HY2, {}, "us.example.com"))
+
+    # ---------------------------------------------------------- 保存兜底
+
+    class _FakeApi:
+        def __init__(self, fail_msg=None):
+            self.calls = []
+            self.fail_msg = fail_msg
+
+        def save_client(self, payload):
+            self.calls.append(payload)
+            if self.fail_msg and len(payload.get("inbounds") or []) > 1:
+                import sui_api
+                raise sui_api.SuiError(self.fail_msg)
+
+        def clients(self):
+            return [{"id": 7, "name": "us"}]
+
+        def restart_core(self):
+            self.calls.append("restart")
+
+    def test_save_ok_does_not_touch_db(self):
+        api = self._FakeApi()
+        patched = []
+        orig = deploy_nodes.patch_client_inbounds_sql
+        deploy_nodes.patch_client_inbounds_sql = lambda cid, ids: patched.append((cid, ids))
+        try:
+            deploy_nodes.save_client_with_fallback(
+                api, {"name": "us", "inbounds": [1, 2]}, [1, 2], "us")
+        finally:
+            deploy_nodes.patch_client_inbounds_sql = orig
+        self.assertEqual(patched, [])
+        self.assertEqual(len(api.calls), 1)
+
+    def test_malformed_json_falls_back_to_single_then_sql(self):
+        import contextlib
+        import io
+
+        api = self._FakeApi("save: failed to update users for inbounds: malformed JSON")
+        patched = []
+        orig = deploy_nodes.patch_client_inbounds_sql
+        deploy_nodes.patch_client_inbounds_sql = lambda cid, ids: patched.append((cid, ids))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy_nodes.save_client_with_fallback(
+                    api, {"name": "us", "inbounds": [1, 2]}, [1, 2], "us")
+        finally:
+            deploy_nodes.patch_client_inbounds_sql = orig
+        # 第一次带 2 个入站（失败）→ 第二次只带第 1 个 → 再直写 DB
+        self.assertEqual(api.calls[0]["inbounds"], [1, 2])
+        self.assertEqual(api.calls[1]["inbounds"], [1])
+        self.assertEqual(patched, [(7, [1, 2])])
+        self.assertIn("restart", api.calls)
+
+    def test_other_errors_propagate(self):
+        api = self._FakeApi("tls: unrecognized server name")
+        with self.assertRaises(Exception) as ctx:
+            deploy_nodes.save_client_with_fallback(
+                api, {"name": "us", "inbounds": [1, 2]}, [1, 2], "us")
+        self.assertIn("unrecognized server name", str(ctx.exception))
+
+
 # ---------------------------------------------------------------- 兼容性表
 
 class TestCompat(unittest.TestCase):
@@ -608,9 +707,13 @@ class TestBenchAndReport(unittest.TestCase):
     def test_bench_tp_url_and_opener(self):
         import urllib.request
         import bench_nodes
-        self.assertTrue(bench_nodes.format_tp_url(bench_nodes.DEFAULT_TP_URL, 100).endswith("bytes=104857600"))
+        # Cloudflare 的 __down 对 bytes >= 100000000 直接 403，请求体被夹到 99_999_999
+        self.assertTrue(bench_nodes.format_tp_url(bench_nodes.DEFAULT_TP_URL, 100).endswith("bytes=99999999"))
+        self.assertTrue(bench_nodes.format_tp_url(bench_nodes.DEFAULT_TP_URL, 10).endswith("bytes=10485760"))
         self.assertEqual(bench_nodes.format_tp_url("https://proof.ovh.net/files/%dMb.dat", 100),
                          "https://proof.ovh.net/files/100Mb.dat")
+        # 无 UA 时 speed.cloudflare.com 回 403 → 吞吐恒为 0，所以 _curl 必须带 UA
+        self.assertTrue(bench_nodes.UA.startswith("Mozilla/5.0"))
         handlers = [h for h in bench_nodes._OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]
         self.assertEqual(handlers, [], "bench_nodes._OPENER 不应包含 ProxyHandler")
 
@@ -626,6 +729,9 @@ class TestBenchAndReport(unittest.TestCase):
             self.assertIn("22", text)
             self.assertIn("sui-fix-inbounds.sh", text)
             self.assertIn('p.type === "hysteria2"', text)
+            # v2rayN 走 mport；Clash 系走 ports —— 两条路径都得写清楚
+            self.assertIn("mport=58888-60888", text)
+            self.assertIn("v2rayN", text)
         self.assertIn("两条读法：", md)
         self.assertNotIn("三条读法：", md)
 

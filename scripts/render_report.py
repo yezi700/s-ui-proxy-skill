@@ -358,10 +358,13 @@ def render_md(d: dict) -> str:
         hop_dash = d["hop_range"].replace(":", "-")
         hy2_tag = next((ib["tag"] for ib in d["inbounds"]
                         if ib["type"] == "hysteria2"), "US-Hysteria2")
-        A("### Hysteria2 端口跳跃（订阅里没有，要手动加一次）")
+        A("### Hysteria2 端口跳跃（Clash 系要手动补一次）")
         A("")
-        A("服务端已经把 `%s/udp` 全部重定向到 Hysteria2 的监听端口，"
-          "但**订阅不会带这段配置**，客户端要自己补：" % d["hop_range"])
+        A("服务端已经把 `%s/udp` 全部重定向到 Hysteria2 的监听端口。" % d["hop_range"])
+        A("")
+        A("- **v2rayN / v2rayNG**：base64 订阅里的链接已经带 `mport=%s`，导入即生效，"
+          "不用再改什么（跳跃间隔是全局参数 `HysteriaItem.HopInterval`，默认 30 秒）" % hop_dash)
+        A("- **Clash 系 / sing-box**：订阅里不带，要自己补下面这段")
         A("")
         A("```yaml")
         A("# mihomo / Clash Meta —— 注意是 ports（复数），不是 port")
@@ -507,6 +510,11 @@ def render_md(d: dict) -> str:
         "SQLite ≥3.45 下在面板编辑订阅用户可能写入带空格的 6 字节 `[1, 3]`，"
         "被误判为 JSONB 导致重启炸核；已安装自愈钩子（`/usr/local/bin/sui-fix-inbounds.sh` "
         "+ `/etc/systemd/system/s-ui.service.d/10-fix-inbounds.conf`）在启动前自动压缩修复。",
+        "**在面板里点「编辑」这个订阅用户会报 `malformed JSON`（改动不生效）** —— s-ui 1.6.7 "
+        "的内嵌 SQLite 把 `clients.inbounds`（≥2 个入站的数组）误判成 JSONB 二进制，"
+        "面板自己的 `json_each()` 因此报错。订阅、延迟、核心配置全都正常，只是**面板保存**这条路径坏了。"
+        "绑定关系是安装时用 DB 直写补的；要改凭据/流量，请重跑 `deploy_nodes.py` 或直接改 `sqlite3`，"
+        "不要用面板的编辑框。",
         "本地实测吞吐只能作参考 —— 你的线路、运营商的 QoS、国际出口都会影响结果，"
         "换到手机上再测一次才算数。",
     ]
@@ -643,10 +651,13 @@ def render_html(d: dict) -> str:
     hy2 = next((ib for ib in d["inbounds"] if ib["type"] == "hysteria2"), None)
     if d.get("hop_range") and hy2:
         hop_dash = d["hop_range"].replace(":", "-")
-        parts.append('<h2>Hysteria2 端口跳跃（订阅里没有，要手动加一次）</h2>')
+        parts.append('<h2>Hysteria2 端口跳跃（Clash 系要手动补一次）</h2>')
         parts.append('<div class="card"><p>服务端已经把 <code>%s/udp</code> '
-                     '全部重定向到 Hysteria2 的监听端口，但<b>订阅不会带这段配置</b>，'
-                     '客户端要自己补：</p>'
+                     '全部重定向到 Hysteria2 的监听端口。</p>'
+                     '<p><b>v2rayN / v2rayNG</b>：base64 订阅里的链接已带 '
+                     '<code>mport=%s</code>，导入即生效（跳跃间隔是全局参数 '
+                     '<code>HysteriaItem.HopInterval</code>，默认 30 秒）。</p>'
+                     '<p><b>Clash 系 / sing-box</b>：订阅里不带，要自己补：</p>'
                      '<pre><code># mihomo / Clash Meta —— 注意是 ports（复数），不是 port\n'
                      '- name: %s\n  type: hysteria2\n  ports: %s\n  hop-interval: 30\n\n'
                      '// Clash Verge Rev / Mihomo 全局扩展脚本（每次刷新订阅自动注入）\n'
@@ -660,7 +671,7 @@ def render_html(d: dict) -> str:
                      '  return config;\n'
                      '}\n\n'
                      '# sing-box\n"server_ports": ["%s"], "hop_interval": "30s"</code></pre>'
-                     '</div>' % (esc(d["hop_range"]), esc(hy2["tag"]),
+                     '</div>' % (esc(d["hop_range"]), esc(hop_dash), esc(hy2["tag"]),
                                  esc(hop_dash), esc(hop_dash), esc(d["hop_range"])))
         parts.append('<div class="note">作用：UDP 被按<b>单端口</b>限速时换端口就能绕开 —— '
                      'TUIC 就是死在这上面。实测代价为零'
@@ -759,6 +770,11 @@ def render_html(d: dict) -> str:
     notes.append('SQLite ≥3.45 下在面板编辑订阅用户可能写入带空格的 6 字节 <code>[1, 3]</code>，'
                  '被误判为 JSONB 导致重启炸核；已安装自愈钩子（<code>/usr/local/bin/sui-fix-inbounds.sh</code> '
                  '+ <code>/etc/systemd/system/s-ui.service.d/10-fix-inbounds.conf</code>）在启动前自动压缩修复。')
+    notes.append('<b>在面板里点「编辑」这个订阅用户会报 <code>malformed JSON</code></b>（改动不生效）—— '
+                 's-ui 1.6.7 的内嵌 SQLite 把 <code>clients.inbounds</code>（≥2 个入站的数组）误判成 JSONB，'
+                 '面板自己的 <code>json_each()</code> 因此报错。订阅、延迟、核心配置都正常，'
+                 '坏的只是<b>面板保存</b>这条路径。要改凭据/流量请重跑 <code>deploy_nodes.py</code> 或直接改 '
+                 '<code>sqlite3</code>，不要用面板的编辑框。')
     notes.append('本地实测吞吐只能作参考 —— 线路、运营商 QoS、国际出口都会影响结果，'
                  '换到手机上再测一次才算数。')
     parts.append('<h2>注意事项</h2><div class="card"><ol>%s</ol></div>'

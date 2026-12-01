@@ -43,6 +43,8 @@
 | 脚本连面板 502，但 curl 能通 | 本机系统代理被 urllib 吃掉了 | §8.6 |
 | 测速结果全是 0.0 Mbps | `-o /dev/null` 在 Windows 上写失败 | §8.7 |
 | 面板看着正常，重启后核心起不来 / `malformed JSON` | SQLite ≥3.45 误判 6 字节 JSONB | §2.10 |
+| 保存用户报 `failed to update users for inbounds: malformed JSON` | 该用户绑了 ≥2 个入站，SQLite 把数组 BLOB 当 JSONB | §3.12 |
+| 面板起不来，日志 `tls: failed to find any PEM data` | 证书申请失败但 acme 建了个 0 字节文件 | §4.4 |
 
 **排查顺序**：先分清是哪一层 —— 服务端在跑？端口通？协议握手成功？
 三层验证见 §7.1，不要一上来就重装面板。
@@ -552,6 +554,79 @@ opts = json.loads(raw)
 
 ---
 
+## §3.12 绑 ≥2 个入站的用户，面板保存必报 `malformed JSON`
+
+**现象**
+
+```
+save: failed to update users for inbounds: malformed JSON
+```
+
+绑 **1** 个入站正常；绑 **2** 个一定失败 —— `[1,2]`、`[1,1]`、`[1,3]` 全都一样，
+与协议类型、config 里的键都无关（2026-11-28 逐个试过）。
+
+**根因**
+
+`clients.inbounds` 是以 BLOB 存的**文本** JSON，首字节 `[` = `0x5B`，
+低半字节 `0x0B` 正好等于 SQLite JSONB 的 array 类型码。内嵌 SQLite ≥3.45
+（s-ui 1.6.7 build `fd54b2bf` 里是 **3.49.1**）会把这个 ≥4 字节的 BLOB 当成 JSONB 解，
+而 `updateUsersForInbounds` 恰好对它调了 `json_each()` → `malformed JSON`。
+单入站的数组 `[1]` 只有 3 字节，落在这条判定之外，所以能用。
+
+**关键：只有写路径坏，读路径完全正常**
+
+面板列表、`users` 注入、三格式订阅、sing-box 配置生成都能正确解析 `[1,2]` ——
+所以已经绑好的用户能一直正常跑（JP 那台就这么活了 9 天，没人编辑过它）。
+
+**复现证据**（同一天、两台机器、同一个二进制 md5 `fd54b2bf`）
+
+| 机器 | 操作 | 结果 |
+|---|---|---|
+| JP | 老用户 `[1,3]` 正常出 2 个节点 | 读 OK |
+| JP | 新建绑 `[1,3]` 的用户 | `clients: malformed JSON` |
+| 新机 | 绑 `[1]` | 成功 |
+| 新机 | 绑 `[1,1]` / `[1,2]` / 编辑成 2 个 | 全部 `malformed JSON` |
+
+也就是说：**这不是某台机器的脏数据，是 1.6.7 这个 build 的通病**，
+老机器的「正常」只是存量数据还没被重写过。
+
+**修复（已固化进 `deploy_nodes.py`）**
+
+`save_client_with_fallback()` 的顺序：
+
+1. 先用 `[第一个入站]` 调 API 保存 —— 拿到 id、`config`、`links`（这些字段面板写得没问题）
+2. 再 `sqlite3` 直写完整数组
+3. `restartSb` 让核心加载新绑定的用户
+
+```bash
+sqlite3 /usr/local/s-ui/db/s-ui.db \
+  "update clients set inbounds = cast('[1,2]' as blob) where id=1;"
+```
+
+**副作用要说清楚**：之后在面板里点「编辑」这个用户仍会报同一个错（改动不生效）。
+改凭据 / 流量请重跑 `deploy_nodes.py` 或直接改 `sqlite3` —— **不要用面板的编辑框**。
+交付文档里必须写明这条，否则用户会以为是自己的操作有问题。
+
+**连带坑：base64 订阅会「少节点」**
+
+`clients.links` 是**落库字段**，而 Clash / sing-box 两种格式是按 inbounds 动态生成的 ——
+兜底路径先按 1 个入站落库时，links 里就只有第一个节点的 URI。于是：
+
+| 订阅格式 | 现象 |
+|---|---|
+| base64（通用） | **只有 1 个节点** ← v2rayN / v2rayNG / Shadowrocket 吃这条 |
+| Clash YAML / sing-box JSON | 节点齐全 |
+
+用户看到的是「v2rayN 里只刷出 AnyTLS，Hysteria2 不见了」，但面板里两个入站都在、
+延迟也正常。`deploy_nodes.py` 现在会在兜底之后调 `ensure_client_links()`
+按入站重建 links（只覆盖 anytls / hysteria2，其它协议会打警告）。
+
+> 别试图把列改成 TEXT 绕过：`inbounds.addrs` / `tls.server` 是 `jsontext.Value`，
+> 从 TEXT 扫描会直接报 `unsupported Scan, storing driver.Value type string into type *jsontext.Value`，
+> 面板连列表都读不出来（试过，比原问题更糟）。
+
+---
+
 ## §4 证书
 
 ### 4.1 一份证书服务多个组件
@@ -590,6 +665,39 @@ CRYPTO_ERROR 0x178 (local): tls: server did not select an ALPN protocol
 ```bash
 grep Le_ReloadCmd /root/.acme.sh/${DOMAIN}*/${DOMAIN}.conf
 ```
+
+---
+
+### 4.4 申请失败时 acme.sh 也会「装」出一份空证书，别用 `-f` 判断成败
+
+`--install-cert` 在 `--issue` 失败后照样会执行：它会建出 **0 字节的 `fullchain.pem`**
+（`privkey.pem` 有时也是半截的）。原来 `install_sui.sh` 只判断
+
+```bash
+[ -f "${CERT_DIR}/fullchain.pem" ] && CERT_OK=1      # ❌ 空文件也算成功
+```
+
+于是把 HTTPS 路径写进 DB，`systemctl restart s-ui` 立刻崩：
+
+```
+sui[...]: tls: failed to find any PEM data in certificate input
+```
+
+而且残留文件会让**下次重跑**走进「已存在证书，跳过申请」分支，永远拿不到证书。
+现在改成：
+
+```bash
+cert_ok() {
+  [ -s "${CERT_DIR}/fullchain.pem" ] && [ -s "${CERT_DIR}/privkey.pem" ] \
+    && grep -q "BEGIN CERTIFICATE" "${CERT_DIR}/fullchain.pem"
+}
+```
+
+失败时还会 `rm -f` 掉残留 + 清掉 `~/.acme.sh/<域名>_ecc`，并把 DB 里的
+`webCertFile/webKeyFile/subCertFile/subKeyFile/webDomain/subDomain` 清空回 HTTP。
+
+**排查入口**：面板起不来且日志里有 `failed to find any PEM data` 时，先看
+`ls -l /root/cert/<域名>/` —— `fullchain.pem` 是 0 字节就说明是这条。
 
 ---
 
@@ -1190,3 +1298,11 @@ rc 23 (CURLE_WRITE_ERROR)，stdout 里的 %{speed_download} 是 0
 NULL = os.devnull
 subprocess.run(["curl", "-o", NULL, "-w", "%{speed_download}", url])
 ```
+
+**2026-11 又踩到同类症状的另外两个原因**（都在 `bench_nodes.py` 里修好了）：
+
+1. **Cloudflare 测速端点对 `bytes >= 100000000` 直接回 403 + 1 字节**
+   （104857600 正好在线以上）。表现同样是吞吐 0/None，而节点其实是好的。
+   现在 `format_tp_url()` 把 Cloudflare 的请求夹到 `99_999_999` 字节（≈95.4 MiB），
+   量级上仍然满足「跑满大文件」。
+2. **`speed.cloudflare.com` 对无 UA 的请求回 403**。`_curl()` 现在统一带浏览器 UA。

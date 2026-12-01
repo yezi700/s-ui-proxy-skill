@@ -174,10 +174,20 @@ PYEOF
 echo ""
 echo "########## 6. 申请 Let's Encrypt 证书 ##########"
 CERT_OK=0
+
+# 证书是否**真的**可用。只看 `-f` 不够：acme.sh 验证失败时
+# `--install-cert` 仍会建出 0 字节的 fullchain.pem，脚本于是误判成功、
+# 把 HTTPS 路径写进 DB，面板启动直接崩在
+# `tls: failed to find any PEM data in certificate input`（实际踩过）。
+cert_ok() {
+  [ -s "${CERT_DIR}/fullchain.pem" ] && [ -s "${CERT_DIR}/privkey.pem" ] \
+    && grep -q "BEGIN CERTIFICATE" "${CERT_DIR}/fullchain.pem" 2>/dev/null
+}
+
 if [ -n "$DOMAIN" ]; then
   ECC_FLAG=""
   [ -d ~/.acme.sh/"${DOMAIN}_ecc" ] && ECC_FLAG="--ecc"
-  if [ -f "${CERT_DIR}/fullchain.pem" ] && [ -f "${CERT_DIR}/privkey.pem" ]; then
+  if cert_ok; then
     echo "已存在证书，跳过申请：${CERT_DIR}"
     CERT_OK=1
     if [ -x ~/.acme.sh/acme.sh ] && { [ -d ~/.acme.sh/"${DOMAIN}_ecc" ] || [ -d ~/.acme.sh/"${DOMAIN}" ]; }; then
@@ -200,7 +210,14 @@ if [ -n "$DOMAIN" ]; then
         --key-file "${CERT_DIR}/privkey.pem" \
         --fullchain-file "${CERT_DIR}/fullchain.pem" \
         --reloadcmd "systemctl restart s-ui" 2>&1 | tail -5
-      [ -f "${CERT_DIR}/fullchain.pem" ] && CERT_OK=1
+      cert_ok && CERT_OK=1
+      # 申请失败会留下 0 字节的 fullchain.pem / 半截 privkey.pem。
+      # 不清理的话，下次重跑会走「已存在证书，跳过申请」分支 → 永远拿不到证书。
+      if [ "$CERT_OK" != "1" ]; then
+        echo "⚠️  证书无效，清理残留文件（避免下次被误判成已存在）"
+        rm -f "${CERT_DIR}/fullchain.pem" "${CERT_DIR}/privkey.pem"
+        rm -rf ~/.acme.sh/"${DOMAIN}_ecc" ~/.acme.sh/"${DOMAIN}"
+      fi
     fi
   fi
 fi
@@ -231,6 +248,17 @@ PYEOF
 else
   echo "⚠️  未取得证书，面板与订阅将使用 HTTP。"
   echo "    可在取得证书后重跑本脚本，或手动在面板设置里填证书路径。"
+  # 上一次跑残留在 DB 里的证书路径必须先清掉，否则重启会崩在
+  # `tls: failed to find any PEM data in certificate input`（见上）。
+  python3 - <<'PYEOF'
+import sqlite3
+c = sqlite3.connect("/usr/local/s-ui/db/s-ui.db")
+for k in ("webCertFile", "webKeyFile", "subCertFile", "subKeyFile",
+          "webDomain", "subDomain"):
+    c.execute("UPDATE settings SET value='' WHERE key=?", (k,))
+c.commit(); c.close()
+print("  已清空 DB 中的证书路径（回退 HTTP）")
+PYEOF
 fi
 
 # ---------------------------------------------------------------- 启动

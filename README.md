@@ -29,8 +29,21 @@ Hysteria2     2083/udp  激进拥塞控制，高丢包链路吞吐最好；58888
 UDP 限速通常按**单端口**做，TUIC 就是这么死的。所以默认把
 `58888-60888/udp` 全部 REDIRECT 到 Hysteria2 的 2083，真掉速时换个端口就绕开。
 
-服务端一条 iptables（`setup_base.sh` 已含），客户端要**手动加一次** ——
-订阅不会带这段：
+服务端一条 iptables（`setup_base.sh` 已含）。客户端分两条路：
+
+**v2rayN / v2rayNG —— 订阅里已经带好了，不用管**
+
+`deploy_nodes.py` 重建分享链接时会把 `mport` 写进 Hysteria2 的 URI
+（v2rayN 的 `Hysteria2Fmt.cs` 只认这个参数，UI 里也看不到它）：
+
+```
+hysteria2://<pw>@<域名>:2083?security=tls&sni=<域名>&fastopen=0&mport=58888-60888#...
+```
+
+跳跃间隔是全局参数，不在节点里：退出 v2rayN → 改 `guiConfigs/guiNConfig.json`
+的 `HysteriaItem.HopInterval`（秒，默认 30）。
+
+**Clash 系 / sing-box —— 要手动补一次**，订阅不带：
 
 ```yaml
 - name: JP-Hysteria2-2083
@@ -41,6 +54,10 @@ UDP 限速通常按**单端口**做，TUIC 就是这么死的。所以默认把
 
 实测代价为零：固定端口 198ms / 78.4 Mbps，跳端口 207ms / 77.4 Mbps；
 把 `hop-interval` 压到 5 秒跑完 100MB（跨 2 次换端口）也没断流。
+另测过「直接把端口指到范围里的 60000」也能通（204），确认 REDIRECT 覆盖整段。
+
+> 不是必须开。只有运营商对单端口 UDP 限速时才需要；跳端口会让连接周期性重建，
+> 延迟偶尔抖一下，平时用固定 2083 更稳。
 
 ## 协议实测（2026-11，同一台机器，三次独立测速）
 
@@ -63,6 +80,12 @@ UDP 限速通常按**单端口**做，TUIC 就是这么死的。所以默认把
    20~26 Mbps，才得出「三轮第一名各不相同」的错误结论。
 
 复现方式：`scripts/bench_nodes.py --sub "<clash 订阅>" --mihomo <mihomo 路径>`。
+
+**2026-11-28 又量到一组极端值**（另一台美国机器，ColoCrossing，RTT ~200ms）：
+AnyTLS **4.1 Mbps** / Hysteria2 **51.8 Mbps**，延迟都是 195ms 左右。
+把 AnyTLS 换到 2053 端口做对照，只有 127 KB/s —— **不是端口被封，是这条线路的
+TCP 面在丢包下塌了（QUIC 反而满速）**。所以「TCP 稳、QUIC 会被限速」不能当默认结论，
+`pitfalls.md` §6.8 那一节讲的正是这个方向的误判。
 
 ## 为什么全部避开 443
 
@@ -105,6 +128,10 @@ UDP 限速通常按**单端口**做，TUIC 就是这么死的。所以默认把
 - **非交互安装**：不走官方交互式 install.sh，直接下 release + 改 DB，每步可回读校验
 - **多机环境隔离**：所有运维脚本支持 `--env envs/<name>.env`（或 `SUI_ENV`），可同时管理多台 VPS
 - **SQLite JSONB 自愈**：自动安装 `sui-fix-inbounds.sh` + systemd `ExecStartPre`，修复 Debian 13 (SQLite ≥3.45) 面板编辑用户后重启炸核的问题（`references/pitfalls.md` §2.10）
+- **多入站保存兜底**：s-ui 1.6.7 的内嵌 SQLite 把 `clients.inbounds` 的数组 BLOB 误判成 JSONB，
+  绑 ≥2 个入站的用户通过面板 API **必然保存失败**（`malformed JSON`）。`deploy_nodes.py`
+  会自动退化成「先用 1 个入站落库 + `sqlite3` 直写完整数组」，并按入站重建
+  `clients.links`（base64 订阅只认这个字段，否则 v2rayN 里只剩一个节点）。见 §3.12
 - **幂等部署**：重复执行不会重复创建对象，增量添加协议时自动合并客户端凭据
 - **三格式订阅**：通用 base64 / Clash YAML / sing-box JSON，一条身份出全部节点
 - **脱敏交付报告**：`render_report.py --redact` 可生成隐藏密码、路径与凭据的 `.redacted` 副本，附带 Clash 全局端口跳跃覆写脚本

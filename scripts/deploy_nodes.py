@@ -239,6 +239,170 @@ def node_specs(cfg: dict) -> list:
     return specs
 
 
+# ---------------------------------------------------------------- 多入站兜底
+
+def patch_client_inbounds_sql(client_id: int, ids: list) -> None:
+    """直接把 clients.inbounds 写成紧凑 JSON 数组，绕过面板 API。
+
+    只做「绑定关系」，不动 config / links —— 那两个字段面板自己写得没问题。
+    """
+    arr = "[" + ",".join(str(int(i)) for i in ids) + "]"
+    sql = "update clients set inbounds = cast('%s' as blob) where id = %d;" % (arr, int(client_id))
+    subprocess.run(["sqlite3", SUI_DB, sql], check=True, capture_output=True)
+    got = subprocess.run(
+        ["sqlite3", SUI_DB, "select cast(inbounds as text) from clients where id=%d;" % int(client_id)],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    print("[client] DB 直写 inbounds = %s" % got)
+
+
+def save_client_with_fallback(api, payload: dict, ids: list, label: str) -> None:
+    """保存客户端；撞上「多入站必失败」这个上游 bug 时退化为 DB 直写。
+
+    ⚠️ 已知问题（2026-11-28 在 s-ui 1.6.7 build fd54b2bf 上实测，JP / US 两台都复现）：
+
+        save: failed to update users for inbounds: malformed JSON
+
+    根因不是数据写坏了：`clients.inbounds` 是以 BLOB 存的文本 JSON，首字节 '['（0x5B）
+    的低半字节 0x0B 恰好等于 SQLite JSONB 的 array 类型码；内嵌 SQLite ≥3.45 会把这个
+    ≥4 字节的 BLOB 当 JSONB 解析，而 `updateUsersForInbounds` 正好对
+    `json_each(clients.inbounds)` 调了 JSON1 函数 → `malformed JSON`。
+
+    - 绑 **1** 个入站：数组 `[1]` 只有 3 字节，不触发 → 保存正常
+    - 绑 **≥2** 个入站：数组 ≥5 字节 → 一定失败（换成 `[1,1]` / `[1,3]` 都一样）
+
+    **读路径完全不受影响**：面板列表、users 注入、三格式订阅、核心配置都能正确解析。
+    所以兜底做法是「先用 1 个入站存进去（拿到 id 和 config/links），再把完整列表直写 DB」。
+    副作用：之后在面板里点「编辑」这个用户仍会报同一个错（改动本身不生效），
+    改凭据/流量请走脚本或 `sqlite3` —— 详见 references/pitfalls.md §3.12。
+    """
+    from sui_api import SuiError
+
+    try:
+        api.save_client(payload)
+        return
+    except SuiError as exc:
+        if "malformed JSON" not in str(exc) or len(ids) < 2:
+            raise
+
+    print("[client] 面板拒绝保存（多入站触发 SQLite JSONB 误判），改走 DB 直写兜底")
+    single = dict(payload)
+    single["inbounds"] = [ids[0]]
+    if payload.get("id"):
+        api.save_client(single)
+        cid = int(payload["id"])
+    else:
+        api.save_client(single)
+        cid = next((c["id"] for c in api.clients() if c.get("name") == label), None)
+        if cid is None:
+            raise RuntimeError("兜底创建后仍找不到用户 %s" % label)
+
+    patch_client_inbounds_sql(cid, ids)
+    try:
+        api.restart_core()
+        print("[client] 已重启 sing-box，让新绑定的入站用户生效")
+    except Exception as exc:  # noqa: BLE001
+        print("⚠️  重启核心失败（配置已落库，可稍后手动重启）：%s" % exc)
+
+
+# ---------------------------------------------------------------- 分享链接
+
+def build_link(ib: dict, conf: dict, domain: str, hop_range: str = ""):
+    """按 S-UI 自己的 URL 格式拼一条分享链接。
+
+    只覆盖本脚本默认会部署的两个协议 —— 格式是照着 S-UI 写出来的
+    `clients.links` 逐字抄的（它那边 `&` 存成 `\\u0026`，这里用裸 `&`，
+    客户端解析 JSON 后完全等价）。其它协议返回 None，由调用方决定怎么处理。
+
+    `hop_range` 给了就往 Hysteria2 的链接里塞 `mport` —— v2rayN / v2rayNG 认这个参数
+    做端口跳跃（查过 Hysteria2Fmt.cs：`mport` → ProtocolExtra.Ports），
+    而 Clash 系的 `ports:` 字段它们不认。S-UI 自己生成链接时不会带，所以只能在这里补。
+    """
+    typ = ib.get("type")
+    tag = ib.get("tag") or ""
+    port = ib.get("listen_port")
+    if typ not in ("anytls", "hysteria2") or not port:
+        return None
+    password = (conf.get(typ) or {}).get("password") or ""
+    if not password:
+        return None
+    query = "security=tls&sni=%s" % domain
+    if typ == "hysteria2":
+        query += "&fastopen=0"
+        if hop_range:
+            # v2rayN 导出的链接里就是 `a-b` 形式（源码里把 ':' 换成 '-'）
+            query += "&mport=%s" % hop_range.replace(":", "-")
+    return "%s://%s@%s:%s?%s#%s" % (typ, password, domain, port, query, tag)
+
+
+def _links_from_db(cid: int) -> list:
+    import json
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % SUI_DB, uri=True)
+        try:
+            row = conn.execute("select cast(links as text) from clients where id=?", (cid,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    if not row or not row[0]:
+        return []
+    try:
+        return json.loads(row[0]) or []
+    except ValueError:
+        return []
+
+
+def ensure_client_links(api, cfg: dict, conf: dict, sub_id: str) -> None:
+    """让 clients.links 覆盖当前所有入站。
+
+    ⚠️ 为什么必须单独修：`clients.links` 是**落库字段**，不是动态生成的 ——
+    而绑 ≥2 个入站的用户只能走「先存 1 个入站再 DB 直写」的兜底路径
+    （见 save_client_with_fallback），于是 links 里只有第一个节点：
+
+        base64（通用）订阅：只有 1 个节点   ← v2rayN / v2rayNG 只吃这个
+        Clash / sing-box 订阅：节点齐全      ← 这两个是按 inbounds 动态生成的
+
+    表现就是「v2rayN 里只刷出 AnyTLS，Hysteria2 不见了」，但面板里两个入站都在。
+    """
+    import json
+    import sqlite3
+
+    domain = cfg["DOMAIN"]
+    hop_range = cfg.get("HY2_HOP_RANGE") or ""
+    client = next((c for c in api.clients() if c.get("name") == sub_id), None)
+    if not client:
+        return
+    mine = set(client.get("inbounds") or [])
+    wanted = []
+    for ib in api.inbounds():
+        if ib["id"] not in mine:
+            continue
+        uri = build_link(ib, conf, domain, hop_range)
+        if uri is None:
+            print("[client] ⚠️ %s（%s）不支持自动重建分享链接 —— base64 订阅里会缺这个节点，"
+                  "请用 Clash / sing-box 格式的订阅" % (ib.get("tag"), ib.get("type")))
+            return
+        wanted.append({"remark": ib["tag"], "type": "local", "uri": uri})
+
+    # 比 uri 而不只比 remark：加了 mport / 换了端口时也要能重写
+    old = [(e.get("remark"), e.get("uri")) for e in _links_from_db(client["id"])]
+    if old == [(w["remark"], w["uri"]) for w in wanted]:
+        return
+
+    conn = sqlite3.connect(SUI_DB)
+    try:
+        conn.execute("update clients set links = cast(? as blob) where id=?",
+                     (json.dumps(wanted, ensure_ascii=False), client["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+    print("[client] 已重建分享链接（base64 订阅会随之齐全）：%s"
+          % "、".join(w["remark"] for w in wanted))
+
+
 # ---------------------------------------------------------------- 核心
 
 def deploy(cfg: dict, dry_run: bool = False) -> int:
@@ -431,7 +595,7 @@ def deploy(cfg: dict, dry_run: bool = False) -> int:
         if dry_run:
             print("[client] 将创建订阅用户 %s" % sub_id)
         else:
-            api.save_client(payload)
+            save_client_with_fallback(api, payload, ib_ids, sub_id)
             print("[client] 订阅用户 %s 创建成功" % sub_id)
     else:
         old_ids = me.get("inbounds") or []
@@ -454,9 +618,14 @@ def deploy(cfg: dict, dry_run: bool = False) -> int:
                 me["inbounds"] = ib_ids
                 me.setdefault("links", [])
                 me["config"] = merged_cfg
-                api.save_client(me)
+                save_client_with_fallback(api, me, ib_ids, sub_id)
         if merged_cfg:
             config = merged_cfg
+
+    # ---------------------------------------------------------- 3.5 分享链接
+    # base64 订阅只认 clients.links 这个落库字段，兜底路径写完 inbounds 后要补一次
+    if not dry_run:
+        ensure_client_links(api, cfg, config, sub_id)
 
     # ---------------------------------------------------------- 4. 汇总
     print("")

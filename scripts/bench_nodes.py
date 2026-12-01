@@ -41,6 +41,8 @@ import urllib.request
 
 LAT_URL = "http://www.gstatic.com/generate_204"
 DEFAULT_TP_URL = "https://speed.cloudflare.com/__down?bytes={bytes}"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 NULL = os.devnull
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -53,9 +55,17 @@ def _free_port() -> int:
 
 
 def format_tp_url(tpl: str, size_mb: int) -> str:
-    """把吞吐测速 URL 模板展开为实际下载链接。"""
+    """把吞吐测速 URL 模板展开为实际下载链接。
+
+    ⚠️ Cloudflare 的 `__down` 端点对 `bytes` >= 100000000 直接回 **403 + 1 字节**，
+    而 104857600（正好 100MiB）就在这条线以上 —— 于是 `speed_download` 恒为 0，
+    脚本把吞吐记成 0/None，看起来像"节点不通"（2026-11-28 实测）。
+    取 99999999 字节（≈95.4 MiB）绕过这个上限，量级上仍是「跑满大文件」。
+    """
     nbytes = size_mb * 1024 * 1024
     if "{bytes}" in tpl or "{mb}" in tpl:
+        if "speed.cloudflare.com" in tpl:
+            nbytes = min(nbytes, 99_999_999)
         return tpl.format(bytes=nbytes, mb=size_mb)
     if "%d" in tpl:
         return tpl % size_mb
@@ -74,8 +84,11 @@ def _api(ctrl_url: str, path: str, data=None, method="GET", timeout=10):
 
 
 def _curl(proxy_url: str, args: list[str], timeout: int = 60) -> str:
-    p = subprocess.run(["curl", "-s", "--noproxy", "", "-x", proxy_url]
-                       + args, capture_output=True, text=True, timeout=timeout)
+    # ⚠️ 必须带 UA：speed.cloudflare.com 对无 UA 的请求直接回 403，
+    #    下载 1 字节 → speed_download≈0 → 吞吐全被记成 0（看起来像"节点不通"）。
+    p = subprocess.run(["curl", "-s", "--noproxy", "", "-x", proxy_url,
+                        "-A", UA] + args,
+                       capture_output=True, text=True, timeout=timeout)
     return p.stdout.strip()
 
 

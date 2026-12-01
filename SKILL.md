@@ -4,7 +4,7 @@ description: 在全新 VPS 上部署 S-UI（sing-box 内核）面板与抗封锁
 metadata:
   description_zh: 在 VPS 上部署 S-UI（sing-box）面板与 AnyTLS / Hysteria2 / Reality / Shadowsocks 节点
   description_en: Deploy an S-UI (sing-box) panel with AnyTLS, Hysteria2, VLESS-Reality and Shadowsocks 2022 nodes
-  version: 1.4.0
+  version: 1.5.0
 ---
 
 # S-UI 代理节点部署
@@ -189,6 +189,13 @@ python scripts/deploy_nodes.py
 ```
 
 幂等：已存在的 TLS 对象 / 入站 / 用户会跳过，不会重复创建或覆盖凭据。
+
+**绑多个入站时保存会失败，脚本已内置兜底**：s-ui 1.6.7 的内嵌 SQLite（3.49.1）把
+`clients.inbounds` 的数组 BLOB 误判成 JSONB，面板自己的 `json_each()` 报 `malformed JSON`
+（详见 `pitfalls §3.12`）。`save_client_with_fallback()` 会自动改成「先用 1 个入站落库
+→ `sqlite3` 直写完整数组 → 重启核心」，随后 `ensure_client_links()` 按入站重建
+`clients.links` —— **这一步不能省**：base64 订阅只认 links，不重建的话 v2rayN 里
+只刷得出第一个节点（Clash / sing-box 两种格式是动态生成的，所以看着是好的）。
 脚本既是本地编排器也是远端执行体 —— 本地跑时把自己上传到 VPS 再以 `--local` 执行，
 所有 API 调用都在 VPS 本机完成。
 
@@ -375,6 +382,10 @@ iptables -L INPUT -n --line-numbers | head -8
 18. **journal 和 DB 备份不是可选项**。sing-box 每个连接记一行日志，无上限会吃满磁盘；
     `s-ui.db` 丢了要整个重配。新装的机器脚本会带上，迁移过来的机器要手工确认。
 19. 涉及删除、覆盖、改端口等破坏性操作前，先向用户说明并取得确认。
+20. **绑 ≥2 个入站的用户无法通过面板 API 保存**（`malformed JSON`）：s-ui 1.6.7 的内嵌 SQLite ≥3.45
+   把 `clients.inbounds` 的数组 BLOB 误判成 JSONB。`deploy_nodes.py` 已内置兜底（先用 1 个入站存进去，
+   再 `sqlite3` 直写完整数组）。副作用是**面板里点「编辑」该用户仍会报同一个错** —— 交付文档必须写明，
+   改凭据/流量走脚本。详见 `pitfalls §3.12`。
 
 ## 排查入口
 
@@ -420,7 +431,7 @@ references/pitfalls.md  →  开头的「症状速查」表格
 | `scripts/sui_api.py` | 面板 API 客户端（Cookie 认证 + Origin 头；也可当 CLI 用） |
 | `scripts/setup_base.sh` | 系统基线：时区、依赖、iptables 白名单、屏蔽 IPv6、BBR |
 | `scripts/install_sui.sh` | 非交互安装 S-UI + ACME 证书 + 改默认密码 + DB 备份与 JSONB 自愈钩子 |
-| `scripts/deploy_nodes.py` | 创建入站 + 订阅用户（幂等；默认 2 个节点 AnyTLS+Hy2，其余按需） |
+| `scripts/deploy_nodes.py` | 创建入站 + 订阅用户（幂等；默认 2 个节点 AnyTLS+Hy2，其余按需；多入站保存失败时自动 DB 直写兜底并重建分享链接） |
 | `scripts/rotate_port.py` | 一键给节点换端口（改入站 + 放行防火墙 + 同步 Hy2 NAT + 验证监听） |
 | `scripts/verify_nodes.sh` | 端到端验证（15+ 项检查，含端口跳跃规则；明确标注验证不了防火墙） |
 | `scripts/bench_nodes.py` | 本机真机拨测：按订阅逐个节点量延迟 + 100MB 持续吞吐 |
