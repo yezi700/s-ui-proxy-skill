@@ -137,7 +137,9 @@ TCP 面在丢包下塌了（QUIC 反而满速）**。所以「TCP 稳、QUIC 会
 - **脱敏交付报告**：`render_report.py --redact` 可生成隐藏密码、路径与凭据的 `.redacted` 副本，附带 Clash 全局端口跳跃覆写脚本
 - **三层验证**：服务端状态 → 外部可达 → 真实客户端拨号，明确标注每层能证明什么
 - **离线测试**：单元测试覆盖密钥格式、端口规划、配置解析、API 参数、脱敏与端口轮换，
-  并校验文档与代码一致（章节引用不悬空、兼容性表与 `CLIENT_SUPPORT` 逐格相等）
+  并校验文档与代码一致（章节引用不悬空、兼容性表与 `CLIENT_SUPPORT` 逐格相等）；
+  另有一组**性质测试 + 跨模块不变量测试**（端口组合全覆盖、诊断矩阵穷举、链接往返、
+  六处节点集一致性），把历史单点修复提炼成对整类输入成立的性质，见 `tests/test_invariants.py`
 - **可配节点集**：`TUIC_PORT` / `SS_PORT` 留空就不部署，防火墙规则同步跟着走
 - **实战坑位**：`references/pitfalls.md` 记录了 50+ 个实际踩过的问题与根因，顶部是
   「症状速查」表 —— 拿着报错原文反查章节，不用从头读
@@ -187,6 +189,7 @@ python scripts/render_report.py --env envs/us.env --redact -o .
 │   └── domain-and-dns.md             # 域名与 DNS 引导
 ├── tests/
 │   ├── test_sui.py                   # 离线回归测试
+│   ├── test_invariants.py            # 性质测试 + 跨模块不变量
 │   └── test_dns.py
 └── examples/deploy.env.example
 ```
@@ -259,6 +262,20 @@ python -m unittest discover -s tests -v
 `TestDocs` 会拿文档去核对代码：所有 `§x.y` 引用必须在 `pitfalls.md` 里真实存在，
 症状速查表每行指向的章节必须落地，README 的兼容性表必须与 `render_report.CLIENT_SUPPORT`
 逐格相等。改代码忘了改文档，测试会红。
+
+### 优化方法：极限施压式提示词的工程化版本
+
+给这个 skill 提需求时不要直接用金句原版（「100x faster」「delete half」「formally prove」），
+套这个公式：**数量级目标 + 防作弊红线 + 可执行验证器 + 收敛边界**，
+并且先停在「基线测量 + 候选清单」阶段确认方向，再放行改代码循环验证。
+
+- **数量级目标**：本仓没有热路径，要降的是 agent 上下文与排障轮次——
+  happy path 只读 `SKILL.md` 执行契约 + 当前 Step，`pitfalls.md` 只读症状命中的那一节。
+- **防作弊红线**：不得用 `lo` 自测冒充外部可达、不得编造实测数字、不得删错误处理凑行数、
+  不得为让测试变绿放宽性质测试、不得悄改 CLI 与 `deploy.env` 契约（全文见 `SKILL.md` 执行契约）。
+- **可执行验证器**：离线测试全集（单点回归 + 性质/不变量）、三层真机验证，拒收口头「已验证」。
+- **收敛边界**：每次只收敛一个模块或一类缺陷（如一个不变量一组验证器），
+  跑通全量离线测试再进下一项；审计明细见 `references/extreme-pressure-audit.md`。
 
 ## 从 3x-ui 迁移
 

@@ -174,13 +174,20 @@ def node_specs(cfg: dict) -> list:
         return _SPEC_CACHE[cache_key]
 
     prefix = (cfg.get("NODE_PREFIX") or "US").strip().upper() or "US"
-    anytls_port = int(cfg.get("ANYTLS_PORT") or 8443)
-    hy2_port = int(cfg.get("HY2_PORT") or 2083)
+
+    def _port_int(key, raw, default):
+        try:
+            return int(raw or default)
+        except (TypeError, ValueError):
+            raise ValueError("%s=%r 不是有效端口（须为整数）" % (key, raw))
+
+    anytls_port = _port_int("ANYTLS_PORT", cfg.get("ANYTLS_PORT"), 8443)
+    hy2_port = _port_int("HY2_PORT", cfg.get("HY2_PORT"), 2083)
     # 键不存在时用默认值；**显式留空**（REALITY_PORT= / SS_PORT= / TUIC_PORT=）表示关掉这个节点。
     # 所以不能用 `or 默认值` —— 那样空字符串会被当成「没设置」又填回默认。
     def _opt(key, default):
         raw = cfg.get(key)
-        return default if raw is None else int(raw or 0)
+        return default if raw is None else _port_int(key, raw, 0)
 
     reality_port = _opt("REALITY_PORT", 0)      # 默认关；要抗探测就填端口
     tuic_port = _opt("TUIC_PORT", 0)            # 默认关（§6.8）
@@ -234,6 +241,27 @@ def node_specs(cfg: dict) -> list:
             "tls": "tuic",   # 必须用带 alpn:["h3"] 的独立 TLS 对象
             "out_extra": {"congestion_control": "bbr", "udp_relay_mode": "native"},
         })
+
+    # 承重不变量（见 references/extreme-pressure-audit.md）：已启用节点的端口必须在
+    # 1-65535 内，且同一传输层内不得重复——重复监听会让 sing-box 核心起不来，
+    # 报错却远在面板/日志里，根因（deploy.env 写错）很难被找到。
+    # 注意 SS 同时占 TCP 与 UDP 两个命名空间，冲突判定要算两边。
+    # 显式把端口填成 443 本函数仍放行：那是用户知情后的覆盖（默认与端口池永不含 443，另有测试锁）。
+    for s in specs:
+        if not 1 <= s["port"] <= 65535:
+            raise ValueError(
+                "%s 端口 %d 无效（须在 1-65535），请修正 deploy.env 后重试" % (s["tag"], s["port"]))
+    for proto_name, types in (("TCP", ("anytls", "vless", "shadowsocks")),
+                              ("UDP", ("hysteria2", "tuic", "shadowsocks"))):
+        seen = {}
+        for s in specs:
+            if s["type"] not in types:
+                continue
+            if s["port"] in seen:
+                raise ValueError(
+                    "端口冲突：%s 与 %s 同为 %s/%d，请给其中一个换端口"
+                    % (seen[s["port"]], s["tag"], proto_name, s["port"]))
+            seen[s["port"]] = s["tag"]
 
     _SPEC_CACHE[cache_key] = specs
     return specs

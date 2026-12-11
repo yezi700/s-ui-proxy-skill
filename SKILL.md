@@ -4,7 +4,7 @@ description: 在全新 VPS 上部署 S-UI（sing-box 内核）面板与抗封锁
 metadata:
   description_zh: 在 VPS 上部署 S-UI（sing-box）面板与 AnyTLS / Hysteria2 / Reality / Shadowsocks 节点
   description_en: Deploy an S-UI (sing-box) panel with AnyTLS, Hysteria2, VLESS-Reality and Shadowsocks 2022 nodes
-  version: 1.5.0
+  version: 1.6.0
 ---
 
 # S-UI 代理节点部署
@@ -32,6 +32,55 @@ AnyTLS / SS / Reality 三个 TCP 协议吞吐 8.1 / 8.3 / 9.8 Mbps —— 实现
 Hy2 吃带宽、AnyTLS 保「UDP 被封」的场景，这两个就覆盖了 95% 的用法。
 详见 `references/pitfalls.md` §6.12；要加回 Reality / SS 就把对应端口填上重跑 `deploy_nodes.py`。
 
+## 执行契约（先读这一节：基线 → 验证 → 才改动）
+
+本 skill 用极限施压式提示词的**优化版公式**约束执行：
+**数量级目标 + 防作弊红线 + 可执行验证器 + 收敛边界**（审计明细见 `references/extreme-pressure-audit.md`）。
+这里的数量级目标不是网速幻觉，而是**上下文与排障轮次降一个量级**：
+happy path 只读本节 + 当前 Step；`pitfalls.md` 先看开头症状速查、命中哪节只读哪节，
+禁止默认通读全文（1300+ 行）。
+
+### 阶段门（每门通过再进下一门）
+
+| 门 | 必须先拿到 | 未过时 |
+|---|---|---|
+| G0 基线 | `check_dns.py` 通过；SSH 探测回读（发行版/架构/面板是否已装）；`deploy.env` 端口集与可选节点清单 | 先修诊断项，不写远端任何东西 |
+| G1 破坏性操作前 | 说明将改什么 + 回滚方式（防火墙 180 秒回滚、DB 备份），破坏性操作取得用户确认（见约束 19） | 停下汇报，不自动执行 |
+| G2 每步回读 | setup/install/deploy 每步回读校验（见各 Step），不假定命令成功 | 停在该步按症状表定位 |
+| G3 交付前 | `verify_nodes.sh`（服务端层）+ `check_ports.py`（外部层）+ 本机真机拨测（客户端层）三层齐全 | 缺哪层就明说哪层未验证，不许写「已验证」一笔带过 |
+
+### 防作弊红线（违反任意一条都算失败）
+
+1. 不得用 VPS 本机 `lo` 自测冒充外部可达；不得跳过真机拨测就报告吞吐结论。
+2. 不得编造实测数字：没有 `measured.json` 就省略实测一节（`render_report.py` 已内置此行为，别绕过）。
+3. 不得为了「简化/省行数」删错误处理、回滚、凭据合并、边界校验。
+4. 不得为了让测试变绿而放宽性质测试；跑出反例先保留反例证据，再修代码（见 `tests/test_invariants.py`）。
+5. 不得输出没有命令输出支撑的「已验证 / 已修复」；结论必须能指到某一层验证的结果。
+6. 不得悄悄改公开契约：脚本 CLI（`--env` / `--redact` / `--dry-run`）、`deploy.env` 键名与留空语义、三格式订阅、客户端 config 键名。
+
+### 承重不变量（跨模块默认成立、但必须有代码或测试兜底）
+
+1. **端口合法且同传输层唯一**：已启用节点端口须在 1-65535、同 TCP（或同 UDP）内不重复；
+   Shadowsocks 同时占 TCP+UDP 两个命名空间。`deploy_nodes.node_specs()` 入口校验 + `TestNodeSpecValidation`。
+2. **443 只作显式覆盖**：默认值、轮换候选池、示例配置永不含 443；用户显式填 443 才放行（见下方第一条原则）。
+   `TestCrossModuleInvariants.test_no_443_in_defaults_pools_or_example`。
+3. **可选节点开⇔全链路出现、关⇔全链路消失**：入站、TLS 对象、防火墙规则、客户端 `config` 键、报告行必须同生同灭，
+   多写一个客户端键会在订阅里生成死节点（§3.11）。
+4. **六处节点集/传输层一致**：`node_specs`、`check_ports.PORT_SPECS`、`rotate_port.NODE_MAP`、
+   `render_report.PROTO_META`、`setup_base.sh`、`verify_nodes.sh` 覆盖同一节点集，传输层判定一致。
+   `TestCrossModuleInvariants`。
+5. **分享链接可往返**：`build_link` 产出的链接能被 `link_params` 原样解析；Hy2 的 `mport` 只在给了跳跃范围时出现（§6.10）。
+6. **凭据合并与脱敏幂等**：`merge_client_config` 不覆盖已有凭据且重复合并无变化；`redact_data` 不改原件、输出不含明文秘密。
+7. **诊断不越界断言**：TCP 为 OPEN 必判「正常」；UDP 永不判「正常/端口被封锁」，只给「需客户端验证」（§1.5）。
+8. **文档即契约**：README 与本文件的兼容性表必须与 `CLIENT_SUPPORT` 逐格一致，所有 § 引用必须能落到真实章节。
+   `tests/test_sui.py:TestDocs` + `tests/test_invariants.py:TestDocInvariants`。
+
+离线验证入口（不需要 VPS）：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## 何时使用
 
 - 用户给了 VPS 凭据，要求搭代理、部署节点、"搭梯子"、自建科学上网
@@ -52,35 +101,23 @@ Hy2 吃带宽、AnyTLS 保「UDP 被封」的场景，这两个就覆盖了 95% 
 | Hysteria2 @ **443**/UDP | 全部 `context deadline exceeded` |
 | Shadowsocks @ 2087/TCP | 3/3 通过（无 TLS 握手，受 443 干扰影响最小） |
 
-同时 VPS 的 443 端口**未认证握手能正常返回上游真证书**，说明服务端没问题 ——
-是 443 端口被针对性干扰。**把 Reality 换到 2053、Hysteria2 换到 2083，立刻 3/3 全通。**
-
-所以本 skill 的所有默认端口都避开 443：AnyTLS 8443/TCP、Hysteria2 2083/UDP、
-Reality 2053/TCP、Shadowsocks 2087/TCP。详见 `references/pitfalls.md` §1。
-
-排查用户"节点突然不能用了"时，**先做这个对照实验**（换端口重试），
-不要一上来就怀疑协议失效或重装面板。
+同一 VPS 对 443 未认证握手能拿到上游真证书，说明服务端没问题，是链路在干扰 443；
+Reality 换 2053、Hy2 换 2083 后立刻 3/3 全通。所以本 skill 默认端口全部避开 443：
+AnyTLS 8443/TCP、Hysteria2 2083/UDP、Reality 2053/TCP、Shadowsocks 2087/TCP。
+用户说「节点突然不能用了」时**先做对照实验**（换端口重试），别先怀疑协议或重装面板。详见 §1。
 
 ## TUIC 默认关闭
 
-2026-11 在一台日本 VPS 上实测：TUIC 能连上、能认证、延迟也正常，
-但吞吐只有 **0.2~0.4 Mbps**，图片和视频基本打不开。
+2026-11 实测：TUIC 能连、能认证、延迟正常，但吞吐只有 **0.2~0.4 Mbps**。
+换端口、换客户端（mihomo → sing-box 官方）都一样慢，服务端日志同秒转发、
+`UdpRcvbufErrors` 增量为 0 —— 不是端口被封、不是客户端、不是服务端卡住。
+同机 Hy2 能跑 78 Mbps 也**不是混淆的功劳**（其入站根本没配 `obfs`）；
+更可能是 TUIC 的会话模型触发了路径 QoS，机制没有定论。
+**别把「TUIC 慢」简化成「明文 QUIC 都被限速」**，否则排查方向全错（§6.8）。
 
-换端口（8443 → 2084）、换客户端（mihomo → sing-box 1.14.4 官方）都是同样结果；
-服务端日志显示连接在同一秒内转发出去，`UdpRcvbufErrors` 增量为 0 ——
-**不是端口被封、不是客户端问题、不是服务端卡住**。
-
-至于为什么同一台机器上的 Hysteria2 能跑 78 Mbps：**不是混淆的功劳** ——
-Hy2 入站的 `options` 里只有 `listen` / `listen_port`，根本没配 `obfs`。
-更可能是 TUIC 的会话/UDP 流模型触发了这条路径的 QoS，机制没有定论。
-**别把「TUIC 慢」简化成「明文 QUIC 都被限速」**，否则排查方向会全错。
-
-所以本 skill 默认**不部署 TUIC**，改用 Shadowsocks 2022 补一个 TCP 系节点：
-客户端兼容面最广（Xray / Surge / QuantumultX 都认）。它的价值是兼容和兜底，
-**不是速度** —— 实测 402ms / 67Mbps，比 AnyTLS 慢一倍多（见 §1.6 实测表）。
-
-用户明确要 TUIC 时：`TUIC_PORT` 填个端口即可，但**先告知上面这个实测结论**，
-别让人装完发现慢再回来排查。详见 `references/pitfalls.md` §6.8。
+所以默认**不部署 TUIC**；补位用 Shadowsocks 2022（兼容面最广，价值在兼容兜底，
+不是速度 —— 实测 402ms，比 AnyTLS 慢一倍多，见 §1.6）。
+用户明确要 TUIC 时先告知上述结论，再填 `TUIC_PORT`。
 
 ## 端口跳跃默认开
 
@@ -386,6 +423,8 @@ iptables -L INPUT -n --line-numbers | head -8
    把 `clients.inbounds` 的数组 BLOB 误判成 JSONB。`deploy_nodes.py` 已内置兜底（先用 1 个入站存进去，
    再 `sqlite3` 直写完整数组）。副作用是**面板里点「编辑」该用户仍会报同一个错** —— 交付文档必须写明，
    改凭据/流量走脚本。详见 `pitfalls §3.12`。
+21. **端口先过校验再建站**：`node_specs()` 拒绝越界（不在 1-65535）与同传输层重复的端口，报错直接指名冲突的两个节点。
+    Shadowsocks 占 TCP+UDP 双栈，SS 与任一 TCP/UDP 节点同号都算冲突。显式填 443 仍放行（用户知情覆盖）。
 
 ## 排查入口
 
@@ -415,7 +454,8 @@ references/pitfalls.md  →  开头的「症状速查」表格
 
 | 文件 | 何时读 |
 |---|---|
-| `references/pitfalls.md` | **每次部署都读**，出问题先看开头的「症状速查」表 |
+| `references/pitfalls.md` | 先看开头的「症状速查」表，命中哪节只读哪节，**禁止默认通读全文** |
+| `references/extreme-pressure-audit.md` | 改 skill 本身（代码/测试/文档）时读：基线、承重不变量与验证器的对应关系 |
 | `references/sui-api.md` | 需要直接调面板 API 时（两套 API、鉴权、对象结构、del 语义） |
 | `references/protocols-and-clients.md` | 选协议、排查"某客户端连不上"、写兼容性矩阵时 |
 | `references/install-env.md` | 需要自定义安装参数（版本、端口、证书路径）时 |

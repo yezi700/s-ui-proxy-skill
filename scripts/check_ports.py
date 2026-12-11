@@ -90,8 +90,12 @@ def parse_listen(block: str) -> set:
     """
     ports = set()
     for line in block.splitlines():
-        for m in re.finditer(r"[:.](\d{1,5})\s", line):
-            ports.add(int(m.group(1)))
+        # 端口后跟空白或行尾：只认行尾能防 `ss` 输出被截断时漏掉最后一个端口，
+        # 而 IP 的点分八位组后面跟的是 `.`/`:`，不会被 lookahead 命中。
+        for m in re.finditer(r"[:.](\d{1,5})(?=\s|$)", line):
+            port = int(m.group(1))
+            if 0 < port <= 65535:
+                ports.add(port)
     return ports
 
 
